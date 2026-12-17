@@ -61,6 +61,7 @@ from .bili_mixin import BiliMixin
 from .history_page import HistoryPage
 from .sidebar import SidebarMixin
 from .results_page import ResultsPage, PRESETS, AUDIO_PRESETS, PRESET_BY_KEY
+from .stream_sniffer.ui_studio import StreamSnifferMixin  # [stream-sniffer]
 
 
 _themed_buttons = ui_kit._themed_buttons
@@ -95,7 +96,7 @@ def _page_fetch(url, marks):
     return webpage.fetch(url, marks)
 
 
-class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMixin, HistoryPage, SidebarMixin, ResultsPage, QMainWindow):
+class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, StreamSnifferMixin, UpdateMixin, BiliMixin, HistoryPage, SidebarMixin, ResultsPage, QMainWindow):  # [stream-sniffer]
     def __init__(self, instance=None):
         super().__init__()
         # 在各页实际构建时才赋值。这里仅声明，不提前改变 hasattr 或 getattr 的结果。
@@ -126,6 +127,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.nav_search: NavItem
         self.nav_tasks: NavItem
         self.nav_hist: NavItem
+        self.nav_sniffer: NavItem  # [stream-sniffer]
         self.navs: dict
         self.side_lists: QWidget
         self.recent_header: ui.SideHeader
@@ -204,6 +206,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._cloud_rec_views: dict
         self.sniff_cards: list
         self._sniff_titles: dict
+        self._ss: object  # [stream-sniffer]
 
         self.instance = instance         # 「只能开一个」的锁：重启软件时要先放开
         self._core_new = ''              # 查到的新内核版本
@@ -290,6 +293,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._tg_init()
         self._cloud_init()
         self._sniff_init()
+        self._stream_sniffer_init()  # [stream-sniffer]
         self._parse_timer = QTimer(self, singleShot=True, interval=400)     # 一次解析很多链接时合并刷新
         self._parse_timer.timeout.connect(self._after_history_change)
         self._side_timer = QTimer(self, singleShot=True)                    # 侧边栏刷新：短时间内的多次合并成一次
@@ -372,7 +376,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         right.addWidget(self.stack, 1)
         root.addLayout(right, 1)
         self.pages = {'parse': self._build_parse_page(), 'tasks': self._build_tasks_page(),
-                      'history': self._build_history_page(), 'log': self._build_log_page()}
+                      'history': self._build_history_page(), 'log': self._build_log_page(),
+                      'sniffer': self._build_sniffer_page()}  # [stream-sniffer]
         for w in self.pages.values():
             self.stack.addWidget(w)
         self.setCentralWidget(central)
@@ -1273,7 +1278,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
                 log.exception('退出时收尾失败：%s', fn)
 
         # 让引擎尽早开始写任务。下面的后台操作都不读写界面控件。
-        jobs = [self.pan.stop]
+        jobs = [self.pan.stop, self._stream_sniffer_shutdown]  # [stream-sniffer]
         if self.cloud:
             jobs.append(self.cloud.flush)
         for name in ('app.browser', 'app.webpage'):

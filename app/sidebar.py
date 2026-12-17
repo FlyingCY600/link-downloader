@@ -61,8 +61,10 @@ class SidebarMixin:
         self.nav_tasks.clicked.connect(lambda: self._go('tasks'))
         self.nav_hist = NavItem('历史记录', 'clock')
         self.nav_hist.clicked.connect(lambda: self._show_section(None))
-        self.navs = {'parse': self.nav_new, 'tasks': self.nav_tasks, 'history': self.nav_hist}
-        for n in (self.nav_new, self.nav_search, self.nav_tasks, self.nav_hist):
+        self.nav_sniffer = NavItem('资源嗅探', 'globe')  # [stream-sniffer]
+        self.nav_sniffer.clicked.connect(lambda: self._go('sniffer'))  # [stream-sniffer]
+        self.navs = {'parse': self.nav_new, 'tasks': self.nav_tasks, 'history': self.nav_hist, 'sniffer': self.nav_sniffer}  # [stream-sniffer]
+        for n in (self.nav_new, self.nav_search, self.nav_sniffer, self.nav_tasks, self.nav_hist):  # [stream-sniffer]
             nl.addWidget(n)
         # 分区 + 最近下载（侧边栏收起时整块藏起来）
         self.side_lists = clear_widget()

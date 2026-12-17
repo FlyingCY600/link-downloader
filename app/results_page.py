@@ -36,7 +36,7 @@ class ResultsPage:
     def _new_parse(self):
         """像 Claude 的「新建」：回到首页（问候语 + 居中输入框）。
         之前的解析结果先留着（首页有「回到刚才的解析结果」），在首页解析新链接时才清掉；下载不受影响。"""
-        if (self.rows or self.pan_cards or self.tg_cards or self.sniff_card is not None) and not self.fresh:
+        if (self.rows or self.pan_cards or self.tg_cards or self.sniff_card is not None or self._ss.auto_cards) and not self.fresh:  # [stream-sniffer]
             self.fresh = True
             self._update_parse_mode()
         self._go('parse')
@@ -226,7 +226,7 @@ class ResultsPage:
         return wrap
 
     def _update_parse_mode(self):
-        n = len(self.rows) + len(self.pan_cards) + len(self.tg_cards) + (1 if self.sniff_card is not None else 0)
+        n = len(self.rows) + len(self.pan_cards) + len(self.tg_cards) + (1 if self.sniff_card is not None else 0) + len(self._ss.auto_cards)  # [stream-sniffer]
         if not n:
             self.fresh = False
         has = bool(n) and not self.fresh       # 有结果、且没点「解析新链接」时显示结果列表
@@ -303,6 +303,7 @@ class ResultsPage:
         m.addAction(icons.icon('magnet', c('text2')), '打开种子文件（.torrent）…', self._open_torrent_files)
         m.addAction(icons.icon('qr', c('text2')), '识别图片里的二维码…', self._qr_pick_files)
         m.addAction(icons.icon('globe', c('text2')), '从网页里找视频…', lambda: self.sniff_prompt())
+        m.addAction(icons.icon('search', c('text2')), '打开网页嗅探工作台…', lambda: self.open_stream_sniffer())  # [stream-sniffer]
         m.addAction(icons.icon('brand_telegram', c('text2')), '我的 Telegram 对话…', self.tg_pick_channel)
         m.addSeparator()
         m.addAction(icons.icon('settings', c('text2')), '下载选项…', lambda: self._open_settings('download'))
@@ -587,8 +588,10 @@ class ResultsPage:
             at = self.res_list.indexOf(row.card) if row.card is not None and shiboken6.isValid(row.card) else 0
             self._append_log('info', f'{row.url} {why.head}，改为从网页里找视频')
             self._remove_result(token)
-            self.sniff_start(row.url, at=max(0, at))
+            self.stream_sniff_auto(row.url, at=max(0, at))  # [stream-sniffer]
             return
+        if self._ss_handle_auto_parse_failed(token):  # [stream-sniffer]
+            return  # [stream-sniffer]
         why = replace(why, head=logsafe.redact(why.head), body=logsafe.redact(why.body))
         raw = logsafe.redact(raw)
         row.state, row.why, row.error, row.error_raw = 'error', why, why.text, raw
@@ -1003,6 +1006,7 @@ class ResultsPage:
         self._pan_clear_cards()
         self._tg_clear_cards()
         self.sniff_remove(update=False)
+        self._ss_clear_auto_cards()  # [stream-sniffer]
         # 不再显示的封面缩略图马上释放（下载页里的任务还在用的留着）
         self.thumbs.release(tv.cover_url for tv in self.task_views.values() if shiboken6.isValid(tv))
         self._update_res_label()
@@ -1035,7 +1039,7 @@ class ResultsPage:
         bits = [f'{ok} / {total} 个视频' if total else '', f'{lists} 个列表' if lists else '',
                 f'{len(self.pan_cards)} 个网盘分享' if self.pan_cards else '',
                 f'{len(self.tg_cards)} 个 Telegram 对话' if self.tg_cards else '']
-        if self.sniff_card is not None:
+        if self.sniff_card is not None or self._ss.auto_cards:  # [stream-sniffer]
             bits.append('网页嗅探')
         txt = ' · '.join(b for b in bits if b)
         if busy:
