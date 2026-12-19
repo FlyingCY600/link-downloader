@@ -29,7 +29,8 @@ type fileServer struct {
 	name   string
 	slow   time.Duration // 每 32KB 睡多久。开始用以后要改，用 setSlow
 	status int
-	mu     sync.Mutex // 管 slow：测试改它的时候，上一个请求可能还没收尾
+	tail   <-chan struct{} // 非空时暂扣文件最后一块，保证能在下载中途测试移除、重启
+	mu     sync.Mutex      // 管 slow：测试改它的时候，上一个请求可能还没收尾
 }
 
 func (s *fileServer) setSlow(d time.Duration) { s.mu.Lock(); s.slow = d; s.mu.Unlock() }
@@ -63,6 +64,14 @@ func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(code)
 	for off := 0; off < len(body); off += 32 << 10 {
 		e := min(off+32<<10, len(body))
+		if s.tail != nil && end == size-1 && e == len(body) {
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-s.tail:
+			}
+		}
 		if _, err := w.Write(body[off:e]); err != nil {
 			return
 		}
@@ -239,18 +248,24 @@ func TestPauseResume(t *testing.T) {
 }
 
 func TestResumeAfterRestart(t *testing.T) {
-	fs := &fileServer{data: randBytes(4 << 20), slow: 10 * time.Millisecond}
+	tail := make(chan struct{})
+	fs := &fileServer{data: randBytes(4 << 20), tail: tail}
 	srv := httptest.NewServer(fs)
 	defer srv.Close()
 	dataDir, dlDir := t.TempDir(), t.TempDir()
 
 	m := newManager(t, dataDir, dlDir, newRecorder(), nil)
+	defer m.Close()
 	v := addURL(t, m, srv.URL+"/a.bin")
 	waitFor(t, "开始有进度", func() bool { g, _ := m.Get(v.ID); return g.Downloaded > 256<<10 })
+	g, _ := m.Get(v.ID)
+	if g.Downloaded <= 0 || g.Downloaded >= int64(len(fs.data)) || g.Status != StatusRunning {
+		t.Fatalf("关软件前应在下载中，实际 %s，已写 %d", g.Status, g.Downloaded)
+	}
 	m.Close() // 模拟关闭软件
 
 	// 重新打开：任务应该还在，并且自动从断点继续
-	fs.setSlow(0)
+	close(tail)
 	m2 := newManager(t, dataDir, dlDir, newRecorder(), nil)
 	defer m2.Close()
 	list := m2.List()
@@ -263,7 +278,8 @@ func TestResumeAfterRestart(t *testing.T) {
 }
 
 func TestRemoveDeletesPartialFile(t *testing.T) {
-	fs := &fileServer{data: randBytes(4 << 20), slow: 10 * time.Millisecond}
+	// 4 路各攒满 1 MiB 才写盘。仅靠放慢服务端，第一次观察到进度时可能已经完成并改名。
+	fs := &fileServer{data: randBytes(4 << 20), tail: make(chan struct{})}
 	srv := httptest.NewServer(fs)
 	defer srv.Close()
 	rec := newRecorder()
@@ -273,17 +289,51 @@ func TestRemoveDeletesPartialFile(t *testing.T) {
 	v := addURL(t, m, srv.URL+"/a.bin")
 	waitFor(t, "开始有进度", func() bool { g, _ := m.Get(v.ID); return g.Downloaded > 0 })
 	g, _ := m.Get(v.ID)
+	if g.Downloaded <= 0 || g.Downloaded >= int64(len(fs.data)) || g.Status != StatusRunning {
+		t.Fatalf("移除前应在下载中，实际 %s，已写 %d", g.Status, g.Downloaded)
+	}
 	partial := g.FilePath + partialExt
+	neighbor := g.FilePath + ".other" + partialExt
+	other := []byte("another task")
+	if err := os.WriteFile(neighbor, other, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(partial); err != nil {
 		t.Fatalf("下载中应该有临时文件：%v", err)
 	}
-	if err := m.Remove(v.ID, false); err != nil {
-		t.Fatal(err)
+	// TaskRemoved 只表示已从队列摘下。卡住文件操作，保证这次通知一定早于实际清理。
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	var report RemovalReport
+	var removeErr error
+	func() {
+		m.filesMu.Lock()
+		defer m.filesMu.Unlock()
+		go func() {
+			defer close(done)
+			report, removeErr = m.RemoveManyWithReport(ctx, []string{v.ID}, false)
+		}()
+		waitFor(t, "任务被删除", func() bool { rec.mu.Lock(); defer rec.mu.Unlock(); return rec.gone[v.ID] })
+		select {
+		case <-done:
+			t.Fatal("临时文件清理前不应返回移除结果")
+		default:
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		t.Fatal("未等到临时文件清理结果")
+	case <-done:
 	}
-	waitFor(t, "任务被删除", func() bool { rec.mu.Lock(); defer rec.mu.Unlock(); return rec.gone[v.ID] })
+	if removeErr != nil || report.Deleted != 1 || len(report.Items) != 1 ||
+		report.Items[0].ID != v.ID || report.Items[0].Kind != "partial" || report.Items[0].Status != "deleted" {
+		t.Fatalf("临时文件清理回执不符：%+v %v", report, removeErr)
+	}
 	if _, err := os.Stat(partial); !os.IsNotExist(err) {
 		t.Fatal("临时文件应该被删除")
 	}
+	sameFile(t, neighbor, other)
 	if len(m.List()) != 0 {
 		t.Fatal("列表里不应该还有任务")
 	}

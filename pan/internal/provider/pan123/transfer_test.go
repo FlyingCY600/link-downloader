@@ -12,6 +12,7 @@ import (
 
 	"pandl/internal/account"
 	"pandl/internal/engine"
+	"pandl/internal/provider/staging"
 	"pandl/internal/share"
 )
 
@@ -23,6 +24,7 @@ type fakeDrive struct {
 	trashed     []int64
 	polls       int
 	reuseCopies bool // 模拟平台对同内容文件去重，返回已存在的 ID
+	otherCopy   bool // 模拟其他设备同时转存一份同内容文件
 }
 
 func addDrive(f *fake123) *fakeDrive {
@@ -80,6 +82,11 @@ func addDrive(f *fake123) *fakeDrive {
 			fileID = 99
 		}
 		d.files[fileID] = ownFile{FileID: fileID, FileName: b.FileList[0].FileName, Etag: b.FileList[0].Etag, ParentFileID: dir, S3KeyFlag: "2-0", UpdateAt: "2020-01-01T00:00:00+08:00"}
+		if d.otherCopy {
+			other := d.files[fileID]
+			other.FileID = 777
+			d.files[777] = other
+		}
 		d.mu.Unlock()
 		writeJSON(w, map[string]any{"code": 0, "data": map[string]any{"taskID": 123456}})
 	})
@@ -180,7 +187,7 @@ func TestConcurrentTransfersHaveIndependentFiles(t *testing.T) {
 		t.Fatalf("两个任务不能认领同一个临时ID：%d", a.source.TempFileID)
 	}
 	first, _ := json.Marshal(a.source)
-	if err := r.Finish(ctx, first); err != nil {
+	if err := r.Finish(ctx, first); err != staging.ErrRetained {
 		t.Fatal(err)
 	}
 	d.mu.Lock()
@@ -190,7 +197,7 @@ func TestConcurrentTransfersHaveIndependentFiles(t *testing.T) {
 		t.Fatal("第一个任务完成时不能删除另一个任务的临时文件")
 	}
 	second, _ := json.Marshal(b.source)
-	if err := r.Finish(ctx, second); err != nil {
+	if err := r.Finish(ctx, second); err != staging.ErrRetained || len(d.trashed) != 0 {
 		t.Fatal(err)
 	}
 }
@@ -233,20 +240,52 @@ func TestNoTrafficFallsBackToTempTransfer(t *testing.T) {
 	if _, err := r.Resolve(ctx, src.Persist, true); err != nil || d.saves != 1 {
 		t.Fatalf("刷新不应重复转存：%v saves=%d", err, d.saves)
 	}
-	// 完成后删除临时文件；没转存过的任务不删任何东西
-	if err := r.Finish(ctx, src.Persist); err != nil || len(d.trashed) != 1 || d.trashed[0] != 99 {
-		t.Fatalf("应删除临时文件：%v %v", err, d.trashed)
+	// 只回状态未确认转存 ID，不得自动删。没转存过的任务不提示。
+	if err := r.Finish(ctx, src.Persist); err != staging.ErrRetained || len(d.trashed) != 0 {
+		t.Fatalf("应提示保留临时文件：%v %v", err, d.trashed)
 	}
-	if err := r.Finish(ctx, raw); err != nil || len(d.trashed) != 1 {
+	if err := r.Finish(ctx, raw); err != nil || len(d.trashed) != 0 {
 		t.Fatalf("没转存过时不应删除：%v %v", err, d.trashed)
 	}
-	// 残留清理：放了很久而且没有任务引用的文件会被删除
+	// 没有本机任务引用不能证明文件是残留。
+	before := len(d.trashed)
 	d.files[99] = ownFile{FileID: 99, ParentFileID: 7, UpdateAt: "2020-01-01T00:00:00+08:00"}
 	d.files[98] = ownFile{FileID: 98, ParentFileID: 7, UpdateAt: "2020-01-01T00:00:00+08:00"}
-	if err := r.Sweep(ctx, []json.RawMessage{src.Persist}); err != nil || len(d.trashed) != 2 || d.trashed[1] != 98 {
-		t.Fatalf("应只清理没有引用的残留：%v %v", err, d.trashed)
+	d.files[97] = ownFile{FileID: 97, ParentFileID: 7, Type: 1, UpdateAt: "2020-01-01T00:00:00+08:00"}
+	if err := r.Sweep(ctx, []json.RawMessage{src.Persist}); err != nil || len(d.trashed) != before {
+		t.Fatalf("不可删除无归属的旧件或目录：%v %v", err, d.trashed)
 	}
 	_ = os.Remove(out)
+}
+
+func TestFinishWithoutCopyReceiptKeepsFile(t *testing.T) {
+	f := newFake123(t)
+	d := addDrive(f)
+	store, _ := account.Open(filepath.Join(t.TempDir(), "a.dat"), nil)
+	_ = store.Put(account.Account{Provider: share.Pan123, UID: "2", Token: "TOKEN_APP"})
+	ctx := context.Background()
+	r := NewResolver(f.srv.Client(), store)
+	ts, err := r.transfer(ctx, "TOKEN_APP", "2", taskSource{ShareKey: "NOFLOW", SharePwd: "1234", FileID: 88, Name: "资料.zip", Etag: f.etag, Size: int64(len(f.content))})
+	if err != nil || ts.TempFileID != 99 {
+		t.Fatalf("只回状态的转存仍可下载：%v", err)
+	}
+	raw, _ := json.Marshal(ts)
+	_ = r.Finish(ctx, raw)
+	if len(d.trashed) != 0 || d.files[99].FileID != 99 {
+		t.Fatalf("仅凭新增同内容文件不可认领清理权限：%v", d.trashed)
+	}
+}
+
+func TestTransferAmbiguousCopies(t *testing.T) {
+	f := newFake123(t)
+	d := addDrive(f)
+	d.otherCopy = true
+	store, _ := account.Open(filepath.Join(t.TempDir(), "a.dat"), nil)
+	r := NewResolver(f.srv.Client(), store)
+	ts, err := r.transfer(context.Background(), "TOKEN_APP", "2", taskSource{ShareKey: "NOFLOW", SharePwd: "1234", FileID: 88, Name: "资料.zip", Etag: f.etag, Size: int64(len(f.content))})
+	if err == nil || ts.TempFileID != 0 || len(d.trashed) != 0 || d.saves != 1 {
+		t.Fatalf("同时新增两份同名同内容文件，不得按最大 ID 认领：id=%d, err=%v", ts.TempFileID, err)
+	}
 }
 
 // 临时转存的那一份没了（用户清空了文件夹、同一个账号的另一台设备当残留清理了），或者连文件夹都删了：
@@ -391,13 +430,13 @@ func TestTransferPersistsWhenDownloadResolutionFails(t *testing.T) {
 			if saves != 1 {
 				t.Fatalf("重试不能重复转存：%d", saves)
 			}
-			if err := r.Finish(ctx, src.Persist); err != nil {
+			if err := r.Finish(ctx, src.Persist); err != staging.ErrRetained {
 				t.Fatal(err)
 			}
 			d.mu.Lock()
 			defer d.mu.Unlock()
-			if len(d.trashed) != 1 || d.trashed[0] != 99 {
-				t.Fatalf("删除任务时应能清理临时文件：%v", d.trashed)
+			if len(d.trashed) != 0 || d.files[99].FileID != 99 {
+				t.Fatalf("删除任务时应保留无归属证明的文件：%v", d.trashed)
 			}
 		})
 	}

@@ -94,6 +94,9 @@ def _snapshot(tasks):
             if info['webpage_url'] != info.get('url') and not any(
                     f.get('url') == info['webpage_url'] for f in info.get('formats', ())):
                 info = {k: info[k] for k in (*core._IDENTITY_KEYS, 'vd_source_id', 'ext', 'duration') if k in info}
+                if info.get('extractor_key') == 'DouyinShare':
+                    keys = ('format_id', 'width', 'height', 'vcodec', 'acodec', 'filesize')
+                    info['formats'] = [{k: f[k] for k in keys if k in f} for f in slim[1].get('formats', [])]
                 refresh = True
         items.append({
             'recovery': t.recovery,

@@ -10,9 +10,12 @@ import java.nio.ByteBuffer
 import java.util.concurrent.CancellationException
 
 /**
- * 用系统自带的 MediaMuxer 封装 MP4（不重新编码，速度很快）。手机上没有 ffmpeg，这里代替它做两件事：
+ * 换封装（不重新编码）：
  * - 合并分开下载的视频流和音频流（B站、YouTube 高清）
  * - 把 HLS 下载得到的 MPEG-TS 重新封装成标准 MP4（电脑版由 ffmpeg 自动完成）
+ *
+ * 先交给随包的 [Ffmpeg]（快得多）；它办不成，或者是要另外处理标记的杜比视界、两个带接缝的 TS，才用这里系统自带的
+ * MediaExtractor + MediaMuxer。
  */
 object Muxer {
     /**
@@ -82,11 +85,13 @@ object Muxer {
     }
 
     /** webm = true：VP9 + Opus 合并成 WebM（MP4 装不了 VP9）。返回要告诉用户的话（没有就是空的） */
-    fun merge(video: File, audio: File, out: File, webm: Boolean = false, isCancelled: () -> Boolean = { false }): String {
-        val join = { mux(listOf(video to "video/", audio to "audio/"), out, webm = webm, isCancelled = isCancelled) }
+    fun merge(video: File, audio: File, out: File, webm: Boolean = false, isCancelled: () -> Boolean = { false },
+              onProgress: (Float) -> Unit = {}): String {
+        val join = { mux(listOf(video to "video/", audio to "audio/"), out, webm = webm, isCancelled = isCancelled, onProgress = onProgress) }
         val dolby = if (webm) null else DolbyVision.find(video)
         if (dolby == null) {
-            join()
+            // 画面和声音各是一个带接缝的 TS（TED）：FFmpeg 两个文件各接各的，接缝一多声音和画面会一点点错开，还是用这里共用接缝表的办法
+            if (isMpegTs(video) || isMpegTs(audio) || !Ffmpeg.merge(video, audio, out, webm, isCancelled, onProgress)) join()
             return ""
         }
         val playable = MediaCaps.hasDecoder(DolbyVision.MIME)
@@ -112,9 +117,11 @@ object Muxer {
     }
 
     /** 把一个文件里的视频轨和音频轨原样装进 MP4。audioOnly：文件里只有声音 */
-    fun remux(input: File, out: File, audioOnly: Boolean = false, isCancelled: () -> Boolean = { false }) =
+    fun remux(input: File, out: File, audioOnly: Boolean = false, isCancelled: () -> Boolean = { false }, onProgress: (Float) -> Unit = {}) {
+        if (Ffmpeg.remux(input, out, audioOnly, isCancelled, onProgress)) return
         mux(if (audioOnly) listOf(input to "audio/") else listOf(input to "video/", input to "audio/"), out,
-            audioOptional = !audioOnly, isCancelled = isCancelled)
+            audioOptional = !audioOnly, isCancelled = isCancelled, onProgress = onProgress)
+    }
 
     /** 文件实际是不是 MPEG-TS（HLS 下载的常见结果，常常名字叫 .mp4）：每 188 字节一个 0x47 同步字节 */
     fun isMpegTs(file: File): Boolean = runCatching {
@@ -153,29 +160,42 @@ object Muxer {
         return if (frames.isEmpty()) null else frames to us
     }
 
-    /** isCancelled：每写几十个样本问一次，用户点了「取消」就停下（抛 CancellationException，输出文件由调用方删掉） */
+    /**
+     * isCancelled：每写几十个样本问一次，用户点了「取消」就停下（抛 CancellationException，输出文件由调用方删掉）。
+     *
+     * 画面和声音在同一个文件里（TS 转 MP4、从视频里提取声音）时只开一个读取器，一趟读完。各开一个的话，每个读取器只取自己
+     * 那条轨道，系统的 TS 读取器会把没人取的另一条一直攒在内存里：「只取声音」的那个攒下整部画面，两小时的视频攒到几个 GB，
+     * 系统就把读取进程结束掉。这时接口不报错，只说「没有更多样本」，和读完了一模一样，成品就只剩前一半（见 [alive]）。
+     */
     private fun mux(inputs: List<Pair<File, String>>, out: File, audioOptional: Boolean = false, webm: Boolean = false,
-                    isCancelled: () -> Boolean = { false }) {
+                    isCancelled: () -> Boolean = { false }, onProgress: (Float) -> Unit = {}) {
         val muxer = MediaMuxer(out.path, if (webm) MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
                                          else MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val extractors = mutableListOf<MediaExtractor>()
         val sources = mutableListOf<Source>()
         val joints = mutableListOf<Long>()
         var maxSize = 2 * 1024 * 1024
+        val shared = inputs.all { it.first == inputs[0].first }
+        val byTrack = HashMap<Int, Source>()          // 共用一个读取器时：读取器里的第几条轨道 → 写到哪
+        // 干到哪了：知道片子多长就按时间，不知道（有的 TS）按读了多少字节
+        var durationUs = 0L
+        val totalBytes = inputs.map { it.first }.distinct().sumOf { it.length() }.coerceAtLeast(1L)
+        var readBytes = 0L
         try {
             for ((file, prefix) in inputs) {
-                val ex = MediaExtractor()
-                try {
-                    ex.setDataSource(file.path)
-                } catch (e: Exception) {
-                    ex.release()
-                    if (inputs.size == 1) error("视频损坏或格式不支持，无法提取声音")
-                    throw e
+                val ex = extractors.firstOrNull().takeIf { shared } ?: MediaExtractor().also {
+                    extractors += it
+                    try {
+                        it.setDataSource(file.path)
+                    } catch (e: Exception) {
+                        if (inputs.size == 1) error("视频损坏或格式不支持，无法提取声音")
+                        throw e
+                    }
                 }
                 val idx = (0 until ex.trackCount).firstOrNull {
                     ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith(prefix) == true
                 }
                 if (idx == null) {
-                    ex.release()
                     if (inputs.size == 1) error("没有找到可提取的音轨")
                     if (prefix == "audio/" && audioOptional) continue      // 没有声音的视频（如 GIF 转的）
                     error("${file.name} 里没有找到 $prefix 轨道")
@@ -183,7 +203,6 @@ object Muxer {
                 ex.selectTrack(idx)
                 val format = ex.getTrackFormat(idx)
                 if (inputs.size == 1 && format.getString(MediaFormat.KEY_MIME) != MediaFormat.MIMETYPE_AUDIO_AAC) {
-                    ex.release()
                     error("暂不支持提取这种声音，只能提取 AAC 音轨")
                 }
                 if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
@@ -192,32 +211,58 @@ object Muxer {
                 if (prefix == "video/" && format.containsKey(MediaFormat.KEY_ROTATION)) {
                     muxer.setOrientationHint(format.getInteger(MediaFormat.KEY_ROTATION))
                 }
+                if (format.containsKey(MediaFormat.KEY_DURATION)) durationUs = maxOf(durationUs, format.getLong(MediaFormat.KEY_DURATION))
                 if (format.containsKey(MediaFormat.KEY_IS_ADTS)) format.setInteger(MediaFormat.KEY_IS_ADTS, 0)     // 头会去掉，见 adtsFrames
                 sources += Source(ex, muxer.addTrack(format), prefix == "video/", format.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_AUDIO_AAC,
                     inputs.size > 1 && isAdts(file), isMpegTs(file), joints)
+                if (shared) byTrack[idx] = sources.last()
             }
+            val one = if (shared) extractors.single() else null
+            // TS 里不要的轨道（只提取声音时的画面）也选上、读到就丢：不选的话系统照样把它攒在内存里
+            if (one != null && isMpegTs(inputs[0].first)) for (i in 0 until one.trackCount) if (i !in byTrack) one.selectTrack(i)
             // TS 的时间戳通常不从 0 开始（如 1.4 秒）：整体平移到 0，各轨道相对位置不变，音画保持同步
             val base = sources.filter { !it.timeless }.mapNotNull { it.extractor.sampleTime.takeIf { t -> t >= 0 } }.minOrNull() ?: 0L
             for (s in sources) {
                 if (!s.timeless) s.base = base                          // 不写时间的声音：和画面一起从 0 开始
-                s.load()
+                if (one == null) s.load()
             }
-            if (inputs.size == 1 && sources.single().done) error("音轨没有内容")
+            if (inputs.size == 1 && one!!.sampleTrackIndex < 0) error("音轨没有内容")
             if (isCancelled()) throw CancellationException("已取消")
             muxer.start()
             val buffer = ByteBuffer.allocateDirect(maxOf(maxSize, 8 * 1024 * 1024))
             val info = MediaCodec.BufferInfo()
-            // 按时间戳交错写入音视频，播放器读取更顺畅
             var n = 0
+            var written = 0L
             while (true) {
                 if (++n % 64 == 0 && isCancelled()) throw CancellationException("已取消")
-                val next = sources.filter { !it.done }.minByOrNull { it.time } ?: break
+                val next = if (one == null) {
+                    // 两个文件：按时间戳交错写入音视频，播放器读取更顺畅
+                    sources.filter { !it.done }.minByOrNull { it.time } ?: break
+                } else {
+                    // 一个文件：读取器自己按时间先后给出两条轨道的样本
+                    val i = one.sampleTrackIndex
+                    if (i < 0) break
+                    val mine = byTrack[i]
+                    if (mine == null) {
+                        readBytes += one.sampleSize.coerceAtLeast(0L)
+                        one.advance()
+                        continue
+                    }
+                    mine.load()
+                    mine
+                }
                 val ex = next.extractor
                 buffer.clear()
                 val size = ex.readSampleData(buffer, 0)
                 if (size < 0) {
+                    if (one != null) break
                     next.done = true
                     continue
+                }
+                readBytes += size
+                if (n % 64 == 0) {
+                    onProgress(if (durationUs > 0) (next.time.toFloat() / durationUs).coerceIn(0f, 1f)
+                               else (readBytes.toFloat() / totalBytes).coerceIn(0f, 1f))
                 }
                 val flags = if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 fun write(offset: Int, length: Int, at: Long, us: Long = 0) {
@@ -225,17 +270,27 @@ object Muxer {
                     info.set(offset, length, at.coerceAtLeast(0), flags)
                     muxer.writeSampleData(next.track, buffer, info)
                     next.wrote(at, us)
+                    written++
                 }
                 val packed = if (next.ts && next.aac) adtsFrames(buffer, size) else null
                 if (packed == null) write(0, size, next.time)
                 else packed.first.forEachIndexed { k, (offset, length) -> write(offset, length, next.time + k * packed.second, packed.second) }
                 ex.advance()
-                next.load()
+                if (one == null) next.load()
             }
+            if (!extractors.all(::alive)) error("系统读取视频时中断了，没有读完")
+            if (inputs.size == 1 && written == 0L) error("音轨没有内容")
             muxer.stop()
         } finally {
-            sources.forEach { it.extractor.release() }
+            extractors.forEach { it.release() }
             runCatching { muxer.release() }
         }
     }
+
+    /**
+     * 读取器背后的系统进程还在不在。它中途被系统结束（内存涨得太多等）时，读取器的接口都不报错：下一个样本是「没有」，
+     * 和读到文件末尾一样。分得清的只有轨道数：读完了还是原来的几条，进程没了就变成 0。
+     * 不查的话，读到一半的视频会被当成完整的存下来（两小时的只剩一小时），原来的文件也跟着删了。
+     */
+    private fun alive(ex: MediaExtractor) = runCatching { ex.trackCount }.getOrDefault(0) > 0
 }

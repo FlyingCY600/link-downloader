@@ -61,8 +61,9 @@ def _probe(ffmpeg, src):
             float((d.get('format') or {}).get('duration') or 0))
 
 
-def make(ffmpeg, src, dst, limit=LIMIT, should_stop=None):
+def make(ffmpeg, src, dst, limit=LIMIT, should_stop=None, *, original=None):
     """转成 GIF 存到 dst。limit：压到多少字节以内，0 = 不压（原尺寸）。
+    只在传入本任务旧成品的签名 original 时允许覆盖。
     返回 (宽, 高, 字节数, 要告诉用户的话)；被取消时抛 InterruptedError。"""
     src = os.path.abspath(src)
     w, h, src_fps, duration = _probe(ffmpeg, src)
@@ -70,7 +71,7 @@ def make(ffmpeg, src, dst, limit=LIMIT, should_stop=None):
         raise RuntimeError('读不出视频的画面')
     colors, fps, scale = first_try(w, h, src_fps, duration, limit)
     work = render_files.work_dir(dst, 'vd_gif_')
-    files = render_files.RenderFiles(work, dst)
+    files = render_files.RenderFiles(work, dst, original)
     base = [ffmpeg, '-nostdin', '-hide_banner', '-v', 'error', '-y', '-i', src]
     try:
         palette = files.reserve('pal.png')

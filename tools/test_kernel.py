@@ -43,6 +43,33 @@ class ContractTest(unittest.TestCase):
 
 
 class UpdateTest(unittest.TestCase):
+    def test_missing_version_does_not_import_before_check(self):
+        """电脑设置页和后台检查都可能赶在预加载前。读取版本不能绕过更新包自检。"""
+        with tempfile.TemporaryDirectory(dir=_BOX) as appdata:
+            root = Path(appdata, 'VideoDownloader')
+            pkg = root / 'core_update.next' / 'yt_dlp'
+            pkg.mkdir(parents=True)
+            (root / 'config.json').write_bytes(b'{}')
+            (pkg / '__init__.py').write_bytes(
+                b'from pathlib import Path\n(Path(__file__).parents[2] / "executed").touch()\n'
+                b'raise RuntimeError("corrupt fixture")')
+            version = pkg / 'version.py'
+            version.write_bytes(b"__version__ = '2099.01.01'\n")
+            cu._write_manifest(str(pkg.parent))
+            version.unlink()
+            code = """
+from app import core_update as cu, core
+assert cu.install_override()
+assert cu.current_version(block=False) == cu.current_version() == '（加载中）'
+core.preload()
+assert not cu.override_active()
+assert cu.current_version() not in ('2099.01.01', '未知', '（加载中）')
+"""
+            p = subprocess.run([sys.executable, '-B', '-c', code], cwd=ROOT, timeout=40,
+                               env=dict(os.environ, APPDATA=appdata), capture_output=True)
+            self.assertEqual(p.returncode, 0, p.stderr[-600:])
+            self.assertFalse((root / 'executed').exists(), '查版本时已执行损坏的更新包')
+
     def test_broken_update(self):
         """文件哈希全对也可能不能用。不能把坏包的一部分和内置版混起来。"""
         for problem in ('raise RuntimeError("broken module")', 'class YoutubeDL: pass'):

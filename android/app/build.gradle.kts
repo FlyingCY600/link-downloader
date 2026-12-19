@@ -21,8 +21,8 @@ android {
         applicationId = "com.videodl.app"
         minSdk = 29                 // Android 10+：可以免权限写入「下载」文件夹
         targetSdk = 36
-        versionCode = 22
-        versionName = "2.9.0"
+        versionCode = 24
+        versionName = "2.9.2"
         ndk {
             abiFilters += listOf("arm64-v8a")     // 手机基本都是 arm64，只打这一种，安装包小一半
         }
@@ -99,6 +99,10 @@ val buildPanEngine = tasks.register<Exec>("buildPanEngine") {
     inputs.dir(panDir.resolve("internal"))
     inputs.dir(panDir.resolve("cmd/pan-engine"))
     inputs.file(panDir.resolve("go.mod"))
+    inputs.file(panDir.resolve("go.sum"))
+    // 真正下载时每个任务都单独核验分块。让兜底存储也和电脑版一样用 Bolt，保留旧 .torrent.db。
+    val goTags = "nowebtorrent,purego_utp,nosqlite"
+    inputs.property("goTags", goTags)
     outputs.file(out)
     val sdkDir = Properties().apply {
         rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
@@ -114,7 +118,7 @@ val buildPanEngine = tasks.register<Exec>("buildPanEngine") {
     environment("GOARCH", "arm64")
     environment("CGO_ENABLED", "1")          // 用 Android 自己的 DNS 解析（纯 Go 在安卓上找不到 DNS 服务器）
     environment("CC", clang.absolutePath)
-    commandLine("go", "build", "-tags", "nowebtorrent,purego_utp", "-trimpath", "-ldflags", "-s -w", "-o", out.get().asFile.absolutePath, "./cmd/pan-engine")
+    commandLine("go", "build", "-tags", goTags, "-trimpath", "-ldflags", "-s -w", "-o", out.get().asFile.absolutePath, "./cmd/pan-engine")
 }
 tasks.named("preBuild") { dependsOn(buildPanEngine) }
 
@@ -160,7 +164,7 @@ val ytDlpEjsVersion = "0.9.0"
 val syncPythonCore = tasks.register<Sync>("syncPythonCore") {
     from(rootProject.file("../app")) {
         include("__init__.py", "core/*.py", "extractors.py", "collection.py", "bilibili.py", "danmaku.py", "config.py", "fsutil.py", "explain.py", "login_check.py",
-            "history.py", "details.py", "task_files.py", "fastdl.py", "fastfd.py", "fragfix.py", "clip.py", "bili_lists.py", "core_update.py", "app_update.py", "gdrive.py", "cloud_guide.py", "secure_store.py", "runtime_update.py",
+            "history.py", "details.py", "task_files.py", "fastdl.py", "fastfd.py", "ffprog.py", "fragfix.py", "clip.py", "bili_lists.py", "core_update.py", "app_update.py", "gdrive.py", "cloud_guide.py", "secure_store.py", "runtime_update.py",
             "page_sniff.py", "sniffer.py", "browser.py", "motion_photo.py", "comments.py", "comment_page.py", "help_guide.py",
             "fonts/VDSans-Regular.ttf", "fonts/VDSans-SemiBold.ttf", "fonts/VDSerif-Regular.ttf", "fonts/VDSerif-SemiBold.ttf",
             "fonts/OFL.txt")       // 评论存档网页里嵌的英文字体（SIL OFL）

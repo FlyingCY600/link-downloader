@@ -3,7 +3,8 @@ package com.videodl.app
 import org.json.JSONObject
 
 internal fun coreInfoOf(o: JSONObject) =
-    CoreInfo(o.optString("version"), o.optString("bundled"), o.optString("downloaded"), o.optBoolean("active"))
+    CoreInfo(o.optString("version"), o.optString("bundled"), o.optString("downloaded"), o.optBoolean("active"),
+        o.optString("error"))
 
 internal fun parseCookies(st: JSONObject): List<CookieSite> {
     val arr = st.optJSONArray("sites") ?: return emptyList()
@@ -49,7 +50,8 @@ internal fun qualityOptions(r: JSONObject): List<QualityOpt> {
     return List(arr.length()) {
         val o = arr.getJSONObject(it)
         QualityOpt(o.getString("label"), o.getString("tag"), o.getString("kind"), o.optLong("size"),
-            o.optInt("res"), o.optInt("streams", 1), o.optString("save"), o.getString("choice"), o.optBoolean("direct"))
+            o.optInt("res"), o.optInt("streams", 1), o.optString("save"), o.getString("choice"), o.optBoolean("direct"),
+            o.optBoolean("preview"))
     }
 }
 

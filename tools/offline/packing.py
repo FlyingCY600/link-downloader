@@ -13,6 +13,52 @@ from unittest.mock import patch
 import build_release as pack
 
 
+class CheckLogsTest(unittest.TestCase):
+    def test_keep_unfinished_and_unknown(self):
+        import release_check as check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / '1217-010001-200'
+            mine = root / '1217-010002-201'
+            old = root / '1217-010000-199'
+            foreign = root / 'notes'
+            other = root / '1217-010003-202'
+            swapped = root / '1217-010004-203'
+            for p in (old, live, foreign, mine, other, swapped):
+                p.mkdir()
+                (p / 'one.log').write_bytes(b'log')
+            (other / 'user.log').write_bytes(b'keep')
+            for p in (old, foreign, other, swapped):
+                logs = {'one.log': check.log_identity(p / 'one.log')}
+                (p / '.finished').write_text(json.dumps(logs), encoding='utf8')
+            (swapped / 'one.log').write_bytes(b'new')
+            with patch.object(check, 'LOGS', str(mine)):
+                check.tidy(keep=1)
+            self.assertFalse(old.exists())
+            self.assertEqual((swapped / 'one.log').read_bytes(), b'new')
+            self.assertEqual((other / 'user.log').read_bytes(), b'keep')
+            for p in (live, foreign, mine, other):
+                self.assertEqual((p / 'one.log').read_bytes(), b'log')
+
+    def test_already_gone(self):
+        import release_check as check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(check, 'LOGS', str(root / 'live')), patch.object(
+                    check.os, 'listdir', return_value=['1217-010002-201']):
+                check.tidy()
+
+
+class AndroidNoticeTest(unittest.TestCase):
+    def test_jsr305_concurrent_credit(self):
+        data = pack.notices.check_sources()
+        if 'com.google.code.findbugs:jsr305:3.0.2' in data['android']['runtime']:
+            text = (pack.notices.ROOT / 'notices/android.txt').read_text(encoding='utf-8')
+            for item in ('GuardedBy', 'Immutable', 'NotThreadSafe', 'ThreadSafe',
+                         'Copyright (c) 2005 Brian Goetz', 'creativecommons.org/licenses/by/2.5'):
+                self.assertTrue(item in text, item)
+
+
 class BuildReleaseTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -152,6 +198,15 @@ class BuildReleaseTest(unittest.TestCase):
         self.assertNotEqual(a, b)
         setup, portable, apk = pack.outputs(a, '1.2.3')
         lock = pack.notices.check_sources()
+        # 只替换这个用例自制的小文件清单，仍用真实校验器检查压缩包。
+        version = lock['android']['pythonVersion']
+        minor = version.rsplit('.', 1)[0]
+        lock['android']['nativeSha256'] = {
+            f'lib/arm64-v8a/libpython{minor}.so': hashlib.sha256(b'\0' + version.encode() + b'\0').hexdigest(),
+        }
+        lock['windows']['nativeSha256'] = {f'ffmpeg/{tool}.exe': hashlib.sha256(b'data').hexdigest()
+                                           for tool in ('ffmpeg', 'ffprobe')}
+        self.enterContext(patch.object(pack.notices, 'check_sources', return_value=lock))
         for name in (setup, portable, apk):
             with self.subTest(name=name), patch.object(pack.notices, 'check_engine') as engine:
                 def fake(stamp, complete=False, with_texts=True):
@@ -176,8 +231,6 @@ class BuildReleaseTest(unittest.TestCase):
                                 with zipfile.ZipFile(native, 'w'):
                                     pass
                                 z.writestr('assets/chaquopy/requirements-arm64-v8a.imy', native.getvalue())
-                                version = lock['android']['pythonVersion']
-                                minor = version.rsplit('.', 1)[0]
                                 z.writestr('assets/chaquopy/build.json', json.dumps({'python_version': minor}))
                                 z.writestr(f'lib/arm64-v8a/libpython{minor}.so', b'\0' + version.encode() + b'\0')
                                 for item in ['classes.dex', 'AndroidManifest.xml', 'META-INF/CERT.RSA',

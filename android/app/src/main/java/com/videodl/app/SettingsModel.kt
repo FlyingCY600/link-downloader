@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 internal class SettingsModel(private val vm: MainViewModel) {
     var wantSubs by mutableStateOf(true)
     var wantCover by mutableStateOf(false)
+    var wantAudioOnly by mutableStateOf(false)       // 仅音频：解析出来默认选声音
     var wantDanmaku by mutableStateOf(false)
     var danmakuFps by mutableStateOf(60)
     var danmakuArea by mutableStateOf(75)            // 弹幕显示范围：画面高度的百分之几
@@ -186,6 +187,17 @@ internal class SettingsModel(private val vm: MainViewModel) {
         wantCover = on
         DownloadRepo.wantCover = on
         vm.prefs.edit().putBoolean("want_cover", on).apply()
+    }
+
+    /** 已经解析出来的卡片也跟着换：开 → 都选声音；关 → 选着声音的回到最高画质，手动挑过清晰度的不动 */
+    fun toggleAudioOnly(on: Boolean) {
+        wantAudioOnly = on
+        vm.prefs.edit().putBoolean("audio_only", on).apply()
+        for (item in vm.items) {
+            if (item.state != "ok") continue
+            if (on) item.selected = pickAudio(item.options)
+            else if (item.options.getOrNull(item.selected)?.kind == "audio") item.selected = 0
+        }
     }
 
     // ------------------------------------------------------------ 保存位置（设置 → 下载）

@@ -383,6 +383,84 @@ class DouyinEmptyPageTest(unittest.TestCase):
         self.assertEqual(pick({'origin_cover': img('o', shot)}), shot)
         self.assertIsNone(pick({}))
 
+    def test_batch_probe_recovers_original(self):
+        import io
+        ex = core.yt().extractors
+        ie = ex.DouyinShareIE(mock.Mock())
+        made = []
+        source = dict(width=3840, height=2160, play_addr={'uri': 'v'})
+        frames = [b'<html>not media</html>', b'', b'good']
+
+        class Reply(io.BytesIO):
+            status = 206
+            url = 'https://media.invalid/orig.mp4'
+            headers = {'Content-Range': 'bytes 0-65535/300000'}
+            limited = False
+
+            def read(self, count=-1):
+                self.limited = 0 < count <= 65536
+                return super().read(count)
+
+        def request(req, *args, **kw):
+            if 'ratio=default' in req.url:
+                data = frames.pop(0)
+            elif '1080p' in req.url:
+                data = b'low'
+            else:
+                return False
+            r = Reply((b'\0\0\0\x18ftypisom' + data).ljust(65536, b' ') if data in (b'good', b'low') else data)
+            made.append(r)
+            return r
+
+        with mock.patch.object(ie, '_request_webpage', request), mock.patch.object(ex, 'probe_mp4_header',
+                lambda data: (3840, 2160, 'h265') if b'good' in data else (1920, 1080, 'h264')):
+            got = ie._extract_formats('1', source)
+        self.assertEqual([(f['format_id'], f['height']) for f in got], [('1080p', 1080), ('original', 2160)])
+        self.assertTrue(all(r.closed and r.limited for r in made))
+        self.assertEqual(got[-1]['vd_verified_url'], Reply.url)
+
+    def test_original_reply_is_a_lower_rendition(self):
+        import io
+        ex = core.yt().extractors
+        ie = ex.DouyinShareIE(mock.Mock())
+        def request(req, *args, **kw):
+            if 'ratio=default' not in req.url:
+                return False
+            resp = io.BytesIO(b'0000ftyp' + answers.pop(0))
+            resp.status, resp.headers, resp.url = 200, {'Content-Length': '10'}, 'https://media.invalid/file'
+            return resp
+        source = dict(width=3840, height=2160, play_addr={'uri': 'v'})
+        with mock.patch.object(ie, '_request_webpage', request), mock.patch.object(ex, 'probe_mp4_header',
+                lambda data: (3840, 2160, 'h265') if data.endswith(b'hi') else (1920, 1080, 'h264')):
+            answers = [b'lo', b'hi']
+            f, = ie._extract_formats('1', source)
+            self.assertEqual(f['height'], 2160)
+            answers = [b'lo', b'lo']
+            f, = ie._extract_formats('1', source)
+            self.assertEqual(f['height'], 1080)
+            self.assertFalse(f['format_note'])
+            self.assertIn('原画未确认', core.build_options({'formats': [f]})[0].label)
+
+
+    def test_default_does_not_keep_wrong_address(self):
+        ex = core.yt().extractors
+        ie = ex.DouyinShareIE()
+        ie._probe = lambda aid, url, ratio, side: (8, b'x', None) if ratio in ('1080p', 'default') else (None, b'', None)
+        with mock.patch.object(ex, 'probe_mp4_header', return_value=(1920, 1080, 'h264')):
+            f, = ie._extract_formats('1', dict(play_addr={'uri': 'v'}))
+        self.assertIn('ratio=default', f['url'])
+
+    def test_no_more_requests_when_blocked(self):
+        ex = core.yt().extractors
+        pace = ex._Pace(1, 4)
+        pace.wait()
+        with self.assertRaises(ex.ExtractorError):
+            pace.captcha(found=True)
+        with mock.patch.object(ex.time, 'sleep') as wait, self.assertRaises(ex.ExtractorError):
+            pace.wait()
+        wait.assert_not_called()
+
+
     def test_which_is_original(self):
         """ratio=default 比别的档都好才叫「原画」（实测有的视频给的是 720p 的省流量版）"""
         ex = core.yt().extractors
@@ -390,7 +468,7 @@ class DouyinEmptyPageTest(unittest.TestCase):
 
         def rows(**by_ratio):
             with core.new_ydl({'quiet': True, 'no_warnings': True, 'logger': core._Logger()}) as ydl, \
-                    mock.patch.object(ex.DouyinShareIE, '_probe', lambda _s, _a, _u, ratio: (lambda v: (v[3], v[:3]) if v else (None, b''))(by_ratio.get('r' + ratio))), \
+                    mock.patch.object(ex.DouyinShareIE, '_probe', lambda _s, _a, _u, ratio, _side: (lambda v: (v[3], v[:3], None) if v else (None, b'', None))(by_ratio.get('r' + ratio))), \
                     mock.patch.object(ex, 'probe_mp4_header', lambda head: head):
                 return [(f['format_id'], f['format_note']) for f in ex.DouyinShareIE(ydl)._extract_formats('1', {'play_addr': {'uri': 'v'}})]
         self.assertEqual(rows(r720p=mid, r1080p=small, rdefault=big), [('720p', None), ('1080p', None), ('original', '原画')])

@@ -22,6 +22,7 @@ type AccountView struct {
 	Expired      bool   `json:"expired"`  // 网盘说这个登录已经失效
 	Checked      bool   `json:"checked"`  // 这次运行里问过网盘，知道登录还有没有效
 	UID          string `json:"uid"`
+	LoginID      string `json:"loginId,omitempty"` // 仅本次运行有效，重新登录就换，不由账号信息生成
 	Nickname     string `json:"nickname"`
 	VIP          string `json:"vip"`
 	IsVIP        bool   `json:"isVip"`
@@ -32,15 +33,21 @@ type AccountView struct {
 
 // 账号列表里显示的网盘（顺序固定）。
 var accountProviders = []struct{ id, note string }{
-	{share.Pan123, "支持 123云盘 App 或微信扫码登录"},
-	{share.Baidu, "用百度网盘 App 扫码登录（首页右上角“相机”）。非会员下大文件时会临时转存到你的网盘，下完自动删除"},
-	{share.Quark, "用夸克 App 扫码登录（首页右上角“扫一扫”）。下载时会临时转存到你的网盘，下完自动删除"},
+	{share.Pan123, "支持 123云盘 App 或微信扫码登录。若需临时转存，副本会保留，请手动核对清理"},
+	{share.Baidu, "用百度网盘 App 扫码登录（首页右上角“相机”）。非会员下大文件时会临时转存到你的网盘。副本会保留，请手动核对清理"},
+	{share.Quark, "用夸克 App 扫码登录（首页右上角“扫一扫”）。优先直接下载，必要时临时转存到你的网盘，只自动清理能核对归属的临时副本"},
 	{share.Mega, "Mega 分享链接不需要登录即可下载"},
-	{share.PikPak, "在浏览器里授权登录（国内要开代理）。图片、音频和两分钟以内的视频不登录也能下，别的要登录：" +
-		"会临时转存到你的网盘再下，下完放进 PikPak 的回收站"},
+	{share.PikPak, "在浏览器里授权登录（国内要开代理）。图片、音频和两分钟以内的视频不登录也能下，其他文件需要登录并临时转存。" +
+		"下载后只将能核对归属的临时副本放进 PikPak 的回收站"},
 }
 
 func (c *Core) view(provider string) AccountView {
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	return c.viewLocked(provider)
+}
+
+func (c *Core) viewLocked(provider string) AccountView {
 	v := AccountView{Provider: provider, ProviderName: share.ProviderName(provider)}
 	for _, p := range accountProviders {
 		if p.id == provider {
@@ -49,6 +56,10 @@ func (c *Core) view(provider string) AccountView {
 	}
 	_, v.CanLogin = c.loginers[provider]
 	if a, ok := c.accounts.Get(provider); ok {
+		if c.loginIDs[provider] == "" {
+			c.loginIDs[provider] = newID()
+		}
+		v.LoginID = c.loginIDs[provider]
 		v.LoggedIn = true
 		v.Expired = c.accounts.Expired(provider)
 		v.Checked = !c.askedAt(provider).IsZero()
@@ -128,11 +139,10 @@ func (c *Core) PollQRLogin(ctx context.Context, provider, id string) (QRPoll, er
 		res.Message = err.Error()
 	}
 	if st == account.QRConfirmed && acc != nil {
-		if err := c.accounts.Put(*acc); err != nil {
-			return QRPoll{}, fmt.Errorf("保存账号失败：%w", err)
+		v, err := c.saveLogin(*acc)
+		if err != nil {
+			return QRPoll{}, err
 		}
-		c.setAsked(provider, time.Now()) // 刚登录好的，不用再问
-		v := c.view(provider)
 		res.Account = &v
 	}
 	return res, nil
@@ -148,11 +158,33 @@ func (c *Core) LoginWithToken(ctx context.Context, provider, token string) (Acco
 	if err != nil {
 		return AccountView{}, err
 	}
-	if err := c.accounts.Put(*acc); err != nil {
+	return c.saveLogin(*acc)
+}
+
+func (c *Core) saveLogin(acc account.Account) (AccountView, error) {
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	delete(c.loginIDs, acc.Provider)
+	if err := c.accounts.Put(acc); err != nil {
 		return AccountView{}, fmt.Errorf("保存账号失败：%w", err)
 	}
-	c.setAsked(provider, time.Now())
-	return c.view(provider), nil
+	c.setAsked(acc.Provider, time.Now())
+	return c.viewLocked(acc.Provider), nil
+}
+
+// AfterLogin 夸克的 UID 可能是重名的昵称。只允许本次登录的回信交接任务。
+func (c *Core) AfterLogin(provider, loginID string, ids []string, wait bool) error {
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	if loginID == "" || c.loginIDs[provider] != loginID || c.accounts.Expired(provider) {
+		return errors.New("登录状态已变，请核对后再继续")
+	}
+	for _, id := range ids {
+		if err := c.Queue.AfterLogin(provider, id, wait); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // 问过网盘、知道登录有没有效以后，这么久之内不再问（网站登录的检查也是 10 分钟）。
@@ -271,6 +303,9 @@ func (c *Core) loginRefused(provider string) {
 
 // Logout 退出登录（删除本机保存的凭证）。
 func (c *Core) Logout(provider string) error {
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	delete(c.loginIDs, provider)
 	c.setAsked(provider, time.Time{})
 	return c.accounts.Delete(provider)
 }

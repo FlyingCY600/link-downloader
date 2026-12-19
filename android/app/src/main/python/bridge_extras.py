@@ -2,12 +2,38 @@
 import glob
 import json
 import os
+import time
 import parse_results as results
+
+
+_EXTRA_TIMEOUT = 30
+
+
+def _extra_options(callback):
+    """限制一次附件获取的网络等待。只有连接和读响应可以脱离下载线程，写文件仍在本线程。"""
+    core = bridge._core
+    end = time.monotonic() + _EXTRA_TIMEOUT
+    cb = callback if callback is None or isinstance(callback, bridge._SafeCallback) else bridge._SafeCallback(callback)
+
+    def stopped():
+        return time.monotonic() >= end or (cb is not None and cb.is_cancelled())
+
+    opts = core.base_options(bridge._settings(), core._Logger())
+    opts.update(socket_timeout=10, retries=1, fragment_retries=1, vd_cancel_http=stopped)
+    return opts, stopped
+
+
+def _completed(prefix):
+    """不把 .srt.part、.xml.part、.part-Frag1 等临时文件当成附件。"""
+    for path in glob.glob(glob.escape(prefix) + '*'):
+        ext = path[len(prefix):]
+        if ext.isalnum() and ext.lower() not in ('part', 'tmp', 'ytdl') and os.path.isfile(path):
+            yield path, ext
 
 
 # ---------------------------------------------------------------- 封面
 
-def cover(key, out_dir):
+def cover(key, out_dir, callback=None):
     """下载封面原图到 out_dir。返回 {path, ext} 或 {error}（格式转换交给安卓端）。"""
     info, _ = results.video(key)
     if not info:
@@ -18,10 +44,13 @@ def cover(key, out_dir):
     core = bridge._core
     from yt_dlp.networking import Request
     try:
-        with core.new_ydl(core.base_options(bridge._settings(), core._Logger())) as ydl:
-            resp = ydl.urlopen(Request(url, headers=bridge._headers(info)))
-            data = resp.read()
-            ctype = (resp.headers.get('Content-Type') or '').lower()
+        opts, stopped = _extra_options(callback)
+        with core.new_ydl(opts) as ydl:
+            with ydl.urlopen(Request(url, headers=bridge._headers(info))) as resp:
+                data = resp.read()
+                ctype = (resp.headers.get('Content-Type') or '').lower()
+        if stopped():
+            return json.dumps({'error': '已跳过封面'}, ensure_ascii=False)
     except Exception as e:  # noqa: BLE001
         return json.dumps({'error': f'下载封面失败：{core.friendly_error(e)[0]}'}, ensure_ascii=False)
     ext = 'webp' if 'webp' in ctype else 'png' if 'png' in ctype else 'jpg'
@@ -34,7 +63,7 @@ def cover(key, out_dir):
 
 # ---------------------------------------------------------------- 弹幕版
 
-def danmaku_prepare(key, index, out_dir, start=0.0, end=0.0, area=75):
+def danmaku_prepare(key, index, out_dir, start=0.0, end=0.0, area=75, callback=None):
     """下载 B站 弹幕并排好位置，供安卓端烧录进视频。
     start、end：只下载了其中一段时，只留这段时间里的弹幕，时间改成从 0 开始。area：弹幕显示范围（画面高度的百分之几）。
 
@@ -49,7 +78,7 @@ def danmaku_prepare(key, index, out_dir, start=0.0, end=0.0, area=75):
     from app import danmaku
     os.makedirs(out_dir, exist_ok=True)
     base = os.path.join(out_dir, 'dm')
-    o = core.base_options(bridge._settings(), core._Logger())
+    o, stopped = _extra_options(callback)
     o.update({'skip_download': True, 'writesubtitles': True, 'subtitleslangs': ['danmaku'],
               'outtmpl': {'default': base + '.%(ext)s'}})
     try:
@@ -57,7 +86,9 @@ def danmaku_prepare(key, index, out_dir, start=0.0, end=0.0, area=75):
             ydl.process_ie_result(dict(info), download=True)
     except Exception as e:  # noqa: BLE001
         return json.dumps({'error': f'获取弹幕失败：{core.friendly_error(e)[0]}'}, ensure_ascii=False)
-    xml = next(iter(glob.glob(glob.escape(base) + '.danmaku.*')), None)
+    if stopped():
+        return json.dumps({'error': '弹幕下载已停止'}, ensure_ascii=False)
+    xml = next((path for path, _ in _completed(base + '.danmaku.')), None)
     if not xml:
         return json.dumps({'error': '获取弹幕失败'}, ensure_ascii=False)
     if end > start:
@@ -82,7 +113,7 @@ def _download_subs(info, opt, out_dir, callback, size=0):
         return []
     callback.on_progress(size, size, 0, '下载字幕')
     base = os.path.join(out_dir, 'subs')
-    o = core.base_options(bridge._settings(), core._Logger())
+    o, stopped = _extra_options(callback)
     o.update({'skip_download': True, 'writesubtitles': True, 'writeautomaticsub': bool(autos),
               'subtitleslangs': human + autos, 'subtitlesformat': 'srt/best', 'ignoreerrors': True,
               'outtmpl': {'default': base + '.%(ext)s'}})
@@ -91,11 +122,15 @@ def _download_subs(info, opt, out_dir, callback, size=0):
             ydl.process_ie_result(dict(core.fix_hls_subs(ydl, info, human, opt)), download=True)
     except Exception:  # noqa: BLE001
         pass
+    if stopped():
+        if not callback.is_cancelled():
+            callback.extra_note = '字幕下载超时，已跳过字幕'
+        return []
     out = []
     for lang in human + autos:
-        for p in glob.glob(glob.escape(f'{base}.{lang}.') + '*'):
+        for p, ext in _completed(f'{base}.{lang}.'):
             out.append({'path': p, 'lang': lang, 'name': core.sub_name(lang, lang in autos),
-                        'ext': os.path.splitext(p)[1].lstrip('.')})
+                        'ext': ext})
     return out
 
 

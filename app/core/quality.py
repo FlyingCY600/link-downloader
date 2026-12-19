@@ -13,11 +13,25 @@ class QualityOption:
     streams: list = field(default_factory=list)   # [(format_id, 预估大小)]
     convert: str = ''      # 下载后转换成：mp3 / flac / m4a（音频）、gif（X 的动图）
     limit: int = 0         # 存成 GIF 时压到多少字节以内，0 = 不压
+    variant: str = ''      # 网站明确标注的 source / preview，不改真实分辨率和格式编号
+
+    @property
+    def preview(self):
+        return self.variant == 'preview'
+
+    @property
+    def video_order(self):
+        return _video_order(self.res, self.variant)
 
     @property
     def selection(self):
         # 同一个下载源可以保存成视频、原音轨和 MP3，重画卡片时也要区分。
         return (self.format, self.kind, self.convert, self.limit) if self.convert else self.format
+
+
+def _video_order(res, variant):
+    # Iwara 无尺寸的原画在数字档前，预览在所有正片后。已知尺寸按像素排，同档原画优先。
+    return (-1 if variant == 'preview' else int(variant == 'source' and not res), res, variant == 'source')
 
 
 _STD_RES = (144, 240, 360, 480, 540, 576, 720, 1080, 1440, 2160, 4320)
@@ -288,6 +302,8 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
     # B站的清晰度是官方档位（1080P 高码率 / 1080P 60帧 / 4K / HDR / 杜比视界…），同分辨率也要分开列
     tiered = (info.get('extractor_key') or '').startswith('BiliBili') and any(
         isinstance(f.get('quality'), int) and f.get('format') and _is_video(f) for f in formats)
+    # Iwara 提供档名而不一定提供分辨率。只认该站的明确编号，不能把其他站的 source 或直播原画抬到 4K 前。
+    iwara = not info.get('is_live') and (info.get('extractor_key') or info.get('extractor') or '').lower() == 'iwara'
 
     combined = []
     groups = {}
@@ -301,7 +317,10 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
         dr = (f.get('dynamic_range') or 'SDR').upper()
         if not hdr and dr != 'SDR':
             continue
-        if _has_audio(f) and not f.get('has_drm'):
+        variant = str(f.get('format_id') or '').lower() if iwara else ''
+        if variant not in ('source', 'preview'):
+            variant = ''
+        if _has_audio(f) and not f.get('has_drm') and variant != 'preview':
             combined.append(f)
         # 抖音的「原画」是作者上传的原始文件，常常比同分辨率的网页版大十倍：单独列一行，两种都能选
         note = '原画' if f.get('format_note') == '原画' else ''
@@ -309,13 +328,16 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
         if not res and isinstance(f.get('quality'), int) and f.get('format_note'):
             # 只给档位名、不给分辨率的（B站直播：超清 / 蓝光 / 原画…）：一个档位一行，从高到低
             note, level = f['format_note'], f['quality']
-        key = (f.get('quality') or 0, 0, '', '') if tiered else (res, level, '' if dr == 'SDR' else dr, note)
+        key = (f.get('quality') or 0, 0, '', '', '') if tiered else (res, level, '' if dr == 'SDR' else dr, note, variant)
         groups.setdefault(key, []).append(f)
     groups = {k: pick_format(fs, codec_pref, duration) for k, fs in groups.items()}
 
     options = []
-    for (_, fps_tag, dr, _note), f in sorted(
-            groups.items(), key=lambda kv: (kv[0][0], kv[0][1], bool(kv[0][2]), kv[0][3]), reverse=True):
+    def video_key(item):
+        (res, level, dr, note, variant), _ = item
+        return _video_order(res, variant), level, bool(dr), note, variant
+
+    for (_, fps_tag, dr, _note, variant), f in sorted(groups.items(), key=video_key, reverse=True):
         fam = codec_family(f.get('vcodec'))
         res = short_side(f)
         note = f.get('format_note') if f.get('format_note') in ('原画',) else ''
@@ -325,9 +347,13 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
             fid_txt = '原画质'           # 看不出分辨率的（如网页嗅探到的单一播放列表）：yt-dlp 给的编号没有意义
         res_txt = f'{res}p{fps_tag or ""}' if res else (
             '带水印版' if 'watermark' in note_raw.lower() else (note_raw or fid_txt))
+        if variant:
+            note = '原画' if variant == 'source' else '预览'
+            if not res:
+                res_txt, note = note, ''
         if dr:
             res_txt += ' HDR' if dr == 'HDR10' else f' {dr}'      # HDR10 / HLG / DV（杜比视界）
-        tag = f'原画 {res_txt}' if note and note != res_txt else res_txt
+        tag = f'{note} {res_txt}' if note and note != res_txt else res_txt
         if tiered:
             # B站的档位名：「杜比视界」「HDR 真彩」看不出分辨率，补上；高帧率也标出来（如「4K 超高清 120帧」）
             tag = f['format']
@@ -349,6 +375,8 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
         if not rate and total and duration:
             rate = total * 8 / duration / 1000
         parts = [tag]
+        if f.get('vd_unconfirmed'):
+            parts.append('原画未确认')
         if fam:
             parts.append(_CODEC_LABEL.get(fam, fam))
         if rate:
@@ -358,7 +386,7 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
         if not _has_audio(f) and not best_audio:
             parts.append('无音轨')
         options.append(QualityOption(label=' · '.join(parts), tag=tag.replace(' ', ''), format=selector,
-                                     kind='video', res=res, size=total, streams=streams))
+                                     kind='video', res=res, size=total, streams=streams, variant=variant))
 
     # 仅音频：每条音轨都列出来（编码 · 码率 · 大小），无损 / 杜比放最前；同编码同码率的只留一个
     def audio_label(a, sz, ext=None):

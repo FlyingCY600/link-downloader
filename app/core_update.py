@@ -288,6 +288,10 @@ def current_version(block=True):
     v = _version_from_file()
     if v:
         return v
+    if _verify_result is None and override_active():
+        # 更新包缺失或读不出 version.py 时，不能为了查版本提前执行它的 __init__.py。
+        # 交给解析器在首次加载时统一自检，设置页和后台检查都不抢先导入。
+        return '（加载中）'
     if not block and 'yt_dlp' in sys.modules:      # 别的线程正在导入，不要在这里等
         return '（加载中）'
     try:

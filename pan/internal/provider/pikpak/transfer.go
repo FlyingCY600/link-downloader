@@ -8,11 +8,13 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"pandl/internal/engine"
+	"pandl/internal/provider/staging"
 	"pandl/internal/share"
 )
 
@@ -23,10 +25,6 @@ import (
 
 // tempDirName 是你网盘里存放临时转存文件的文件夹。
 const tempDirName = "PanDL临时转存（可删除）"
-
-// 残留文件超过多久没被任何任务引用就清理掉。同一个账号的手机版、电脑版共用这个文件夹，互相看不到对方在下什么，
-// 免费账号限速以后一个文件能下大半天，所以给得比较宽。
-const sweepAge = 24 * time.Hour
 
 // maxBatch 是一次最多转存几个文件。
 const maxBatch = 100
@@ -40,6 +38,7 @@ var (
 // own 是自己网盘里的文件。
 type own struct {
 	file
+	Parent  string `json:"parent_id"`
 	Changed string `json:"modified_time"`
 	Phase   string `json:"phase"`
 	Trashed bool   `json:"trashed"`
@@ -78,12 +77,20 @@ func (f *own) same(ts taskSource) bool {
 // plan 记着这次运行里哪些文件多半要转存、哪些已经存好了。PikPak 的免费账号每天只能转存几次，一次可以存很多个文件，
 // 所以轮到一个文件要转存时，把同一个分享里排在后面的也一起存好。
 type plan struct {
-	mu   sync.Mutex
-	want []taskSource
-	done map[string]string // 账号 + 分享 + 文件 → 自己网盘里那一份的 ID
+	mu      sync.Mutex
+	want    []taskSource
+	done    map[string]earlyCopy // 仅登记一起存好的其他本地任务
+	pending map[string]copyState // 其他本地任务已被同批转存选中，尚未收到副本 ID
 }
 
-func planKey(user, shareID, file string) string { return user + "\n" + shareID + "\n" + file }
+type earlyCopy struct{ id, dir, owner string }
+
+type copyState uint8
+
+const (
+	copyWaiting copyState = iota + 1
+	copyUncertain
+)
 
 // add 记下加进了下载列表、多半要转存的文件。
 func (p *plan) add(ts taskSource) {
@@ -92,61 +99,83 @@ func (p *plan) add(ts taskSource) {
 	p.want = append(p.want, ts)
 }
 
-// drop 在文件下完、任务删掉以后调用：不再跟着别的文件一起转存。返回已经存好、用不着了的那一份，清理掉以后再 forget
+// drop 轮到本任务或清理时调用：不再跟着别的文件一起转存。返回已经存好的那一份，清理掉以后再 forget
 // （先忘掉的话，清理时正好连不上，以后就没人记得它了）。
-func (p *plan) drop(user string, ts taskSource) string {
+func (p *plan) drop(ts taskSource) (earlyCopy, copyState) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i, w := range p.want {
-		if w.Share == ts.Share && w.File == ts.File {
+		if w.Share == ts.Share && w.File == ts.File && w.LocalID == ts.LocalID {
 			p.want = append(p.want[:i:i], p.want[i+1:]...)
 			break
 		}
 	}
-	return p.done[planKey(user, ts.Share, ts.File)]
+	return p.done[ts.LocalID], p.pending[ts.LocalID]
 }
 
 // forget 忘掉存好的那一份（它没了）。
-func (p *plan) forget(user string, ts taskSource) {
+func (p *plan) forget(ts taskSource) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.done, planKey(user, ts.Share, ts.File))
+	delete(p.done, ts.LocalID)
+	delete(p.pending, ts.LocalID)
 }
 
-func (p *plan) copy(user string, ts taskSource) string {
+func (p *plan) copy(ts taskSource) earlyCopy {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.done[planKey(user, ts.Share, ts.File)]
+	return p.done[ts.LocalID]
 }
 
 // saved 记下一次转存的结果（分享里的文件 ID → 自己网盘里那一份的 ID）。
-func (p *plan) saved(user, shareID string, copies map[string]string) {
+func (p *plan) saved(ts taskSource, copies map[string]string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.done == nil {
-		p.done = map[string]string{}
+		p.done = map[string]earlyCopy{}
 	}
-	for file, id := range copies {
-		p.done[planKey(user, shareID, file)] = id
+	for file, local := range ts.Batch {
+		if local != "" && copies[file] != "" {
+			p.done[local] = earlyCopy{copies[file], ts.TempDir, ts.TempOwner}
+			delete(p.pending, local)
+		}
 	}
 }
 
 // batch 返回这次要转存的文件：ts 排第一，后面是同一个分享里还没存、网盘也放得下的。free 是剩余空间，-1 = 不知道（那就只存 ts）。
-func (p *plan) batch(user string, ts taskSource, free int64) []string {
+func (p *plan) batch(ts *taskSource, free int64) []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.pending == nil {
+		p.pending = make(map[string]copyState)
+	}
 	ids := []string{ts.File}
+	ts.Batch = make(map[string]string)
 	free -= ts.Size
 	seen := map[string]bool{ts.File: true}
 	for _, w := range p.want {
 		if w.Share == ts.Share && w.Pwd == ts.Pwd && !seen[w.File] && w.Size <= free && len(ids) < maxBatch &&
-			p.done[planKey(user, w.Share, w.File)] == "" {
+			w.LocalID != "" && p.pending[w.LocalID] == 0 && p.done[w.LocalID].id == "" {
 			seen[w.File] = true
+			ts.Batch[w.File] = w.LocalID
+			p.pending[w.LocalID] = copyWaiting
 			ids = append(ids, w.File)
 			free -= w.Size
 		}
 	}
 	return ids
+}
+
+func (p *plan) endBatch(batch map[string]string, uncertain bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, local := range batch {
+		if uncertain && p.pending[local] == copyWaiting {
+			p.pending[local] = copyUncertain
+		} else {
+			delete(p.pending, local)
+		}
+	}
 }
 
 // space 是网盘空间。
@@ -264,9 +293,19 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (c *client) user() string {
+type ownerKey struct{}
+
+// 一次操作的所有请求（包括令牌刷新后重发）必须使用同一个账号。
+func (c *client) pinUser(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownerKey{}, c.user(ctx))
+}
+
+func (c *client) user(ctx context.Context) string {
+	if user, ok := ctx.Value(ownerKey{}).(string); ok {
+		return user
+	}
 	acc, _ := c.accounts.Get(share.PikPak)
-	return acc.UID
+	return staging.Owner(acc.UID)
 }
 
 // viaDrive 转存到自己网盘，再从那里下。
@@ -301,7 +340,8 @@ func (r *Resolver) viaDrive(ctx context.Context, ts taskSource) (*engine.Source,
 	if err != nil {
 		return nil, err
 	}
-	ts.Task, ts.Asked = "", 0
+	ts.Task, ts.Asked, ts.Batch, ts.OriginDir = "", 0, nil, ""
+	ts.TempOwner = r.c.user(ctx)
 	persist, _ := json.Marshal(ts)
 	if err := engine.PersistSource(ctx, persist); err != nil {
 		return &engine.Source{Persist: persist}, err
@@ -321,8 +361,13 @@ func (r *Resolver) existing(ctx context.Context, ts *taskSource) (string, error)
 	if id, err := r.resume(ctx, ts); id != "" || err != nil {
 		return id, err
 	}
-	if id := r.c.plan.copy(r.c.user(), *ts); id != "" {
-		return id, nil
+	ts.Confirmed, ts.TempDir = false, ""
+	if early := r.c.plan.copy(*ts); early.id != "" {
+		if early.owner != r.c.user(ctx) {
+			return "", engine.Permanent(staging.ErrAccountChanged)
+		}
+		ts.Confirmed, ts.TempDir = true, early.dir
+		return early.id, nil
 	}
 	dir, err := r.tempDir(ctx, false)
 	if err != nil || dir == "" {
@@ -372,7 +417,11 @@ func (r *Resolver) save(ctx context.Context, ts *taskSource, free int64) (string
 	if err := o.err(); err != nil {
 		return "", permanentIfGone(err)
 	}
-	ids := r.c.plan.batch(r.c.user(), *ts, free)
+	ids := r.c.plan.batch(ts, free)
+	defer func(batch map[string]string) {
+		// 明确拒绝或回退到单项时释放名额。请求发出后中断的，不能把没拿到回执当成没转存。
+		r.c.plan.endBatch(batch, ts.Batch != nil && (ts.Task != "" || ts.Asked > 0))
+	}(ts.Batch)
 	for {
 		id, err := r.restore(ctx, ts, o.PassToken, ids)
 		if !refused(err) { // 存好了；或者网络不通、服务器忙，等会儿自动重试时先看看存进去没有
@@ -380,6 +429,7 @@ func (r *Resolver) save(ctx context.Context, ts *taskSource, free int64) (string
 		}
 		if k := kindOf(err); len(ids) > 1 && k != kindOwn && !strings.Contains(k, kindTimes) {
 			ids = ids[:1] // 一起存不行（别的文件有问题，或者加起来放不下）：只存这一个
+			ts.Batch = nil
 			continue
 		}
 		if e := driveErr(err); e != err { //nolint:errorlint // 看有没有换成别的说法
@@ -391,6 +441,7 @@ func (r *Resolver) save(ctx context.Context, ts *taskSource, free int64) (string
 
 // restore 转存 ids（第一个是 ts），等它做完，返回 ts 那一份的 ID。
 func (r *Resolver) restore(ctx context.Context, ts *taskSource, pass string, ids []string) (string, error) {
+	ts.TempOwner, ts.TempDir, ts.Confirmed, ts.OriginDir = r.c.user(ctx), "", false, ""
 	// 时间按服务器的算（本机时间可能不准），下次拿它和转存任务的时间比
 	asked := time.Now().Add(time.Duration(r.c.skew.Load()) * time.Millisecond).Unix()
 	if err := ts.keep(ctx, "", asked); err != nil {
@@ -398,8 +449,9 @@ func (r *Resolver) restore(ctx context.Context, ts *taskSource, pass string, ids
 	}
 	var res struct {
 		status
-		Task   string `json:"restore_task_id"`
-		Params traced `json:"params"`
+		Task      string `json:"restore_task_id"`
+		OriginDir string `json:"file_id"`
+		Params    traced `json:"params"`
 	}
 	err := r.c.drive(ctx, http.MethodPost, "/drive/v1/share/restore", nil, map[string]any{"share_id": ts.Share,
 		"pass_code_token": pass, "file_ids": ids, "params": map[string]string{"trace_file_ids": strings.Join(ids, ",")}}, &res)
@@ -413,25 +465,34 @@ func (r *Resolver) restore(ctx context.Context, ts *taskSource, pass string, ids
 		return "", err
 	}
 	if m := res.Params.copies(); m[ts.File] != "" { // 当场就存好了
-		return r.arrived(ctx, *ts, m), nil
+		ts.Confirmed = true
+		return r.arrived(ctx, ts, m), nil
 	}
 	if res.Task == "" {
 		return "", errors.New("PikPak 转存没有返回任务编号")
 	}
+	ts.Confirmed = true
+	ts.OriginDir = res.OriginDir
 	if err := ts.keep(ctx, res.Task, asked); err != nil {
 		return "", err
 	}
-	return r.wait(ctx, ts)
+	return r.wait(ctx, ts, false)
 }
 
 // arrived 记下存好的几份，挪进临时文件夹，返回 ts 那一份的 ID。
-func (r *Resolver) arrived(ctx context.Context, ts taskSource, copies map[string]string) string {
-	r.c.plan.saved(r.c.user(), ts.Share, copies)
+func (r *Resolver) arrived(ctx context.Context, ts *taskSource, copies map[string]string) string {
+	if !ts.Confirmed || ts.TempOwner == "" {
+		return copies[ts.File] // 时间相近的转存任务可能来自其他设备，只能用于下载
+	}
 	ids := make([]string, 0, len(copies))
-	for _, id := range copies {
+	for file, id := range copies {
+		if file != ts.File && ts.Batch[file] == "" {
+			continue
+		}
 		ids = append(ids, id)
 	}
-	r.tidy(ctx, ids)
+	ts.TempDir = r.tidy(ctx, ids)
+	r.c.plan.saved(*ts, copies)
 	return copies[ts.File]
 }
 
@@ -468,7 +529,7 @@ type task struct {
 }
 
 // wait 等转存任务做完，返回 ts 那一份的 ID。任务没做成时返回 apiError。
-func (r *Resolver) wait(ctx context.Context, ts *taskSource) (string, error) {
+func (r *Resolver) wait(ctx context.Context, ts *taskSource, recovering bool) (string, error) {
 	every := pollEvery
 	for end := time.Now().Add(pollMax); ; every = min(every*3/2, 5*pollEvery) {
 		var t task
@@ -487,7 +548,36 @@ func (r *Resolver) wait(ctx context.Context, ts *taskSource) (string, error) {
 			return "", &apiError{Kind: kind, Desc: t.Message}
 		case "PHASE_TYPE_COMPLETE":
 			if m := t.Params.copies(); m[ts.File] != "" {
-				return r.arrived(ctx, *ts, m), nil
+				if t.ID != "" && t.ID != ts.Task {
+					return "", errors.New("PikPak 转存任务编号不一致，请稍后重试")
+				}
+				if recovering && ts.Confirmed {
+					// 在暂停期间用户可能已挪走副本，不能按旧任务号把它移回来。
+					if ts.OriginDir == "" {
+						ts.Confirmed = false
+						return m[ts.File], nil
+					}
+					files, err := r.c.list(ctx, ts.OriginDir, false)
+					if err != nil {
+						return "", err
+					}
+					original := make(map[string]bool)
+					for _, f := range files {
+						if f.Kind == "drive#file" && f.Parent == ts.OriginDir && !f.Trashed {
+							original[f.ID] = true
+						}
+					}
+					if !original[m[ts.File]] {
+						ts.Confirmed = false
+						return m[ts.File], nil
+					}
+					for file, id := range m {
+						if !original[id] {
+							delete(m, file)
+						}
+					}
+				}
+				return r.arrived(ctx, ts, m), nil
 			}
 			_ = ts.keep(ctx, "", 0)
 			return "", &apiError{Kind: "restore_failed", Desc: "转存做完了，但里面没有这个文件"}
@@ -508,6 +598,7 @@ func (r *Resolver) resume(ctx context.Context, ts *taskSource) (string, error) {
 		return "", nil
 	}
 	if ts.Task == "" {
+		ts.Confirmed = false
 		var l struct {
 			Tasks []task `json:"tasks"`
 		}
@@ -517,14 +608,16 @@ func (r *Resolver) resume(ctx context.Context, ts *taskSource) (string, error) {
 		}
 		for _, t := range l.Tasks {
 			at, err := time.Parse(time.RFC3339, t.Created)
-			if t.ID != "" && strings.Contains(string(t.Params.Files), ts.File) && err == nil && at.Unix() >= ts.Asked-120 {
+			var waiting string
+			_ = json.Unmarshal(t.Params.Files, &waiting)
+			if t.ID != "" && (t.Params.copies()[ts.File] != "" || slices.Contains(strings.Split(waiting, ","), ts.File)) && err == nil && at.Unix() >= ts.Asked-120 {
 				ts.Task = t.ID
 				break
 			}
 		}
 	}
 	if ts.Task != "" {
-		id, err := r.wait(ctx, ts)
+		id, err := r.wait(ctx, ts, true)
 		if !refused(err) {
 			return id, err
 		}
@@ -533,24 +626,27 @@ func (r *Resolver) resume(ctx context.Context, ts *taskSource) (string, error) {
 	return "", nil
 }
 
-// tidy 把转存出来的文件挪进临时文件夹：转存只会放进 PikPak 默认的文件夹，和你自己存的混在一起不好认，清理残留也要靠这个文件夹。
-// 挪不了不要紧，照样能下、能清理。
-func (r *Resolver) tidy(ctx context.Context, ids []string) {
+// tidy 把已确认转存的文件从 PikPak 默认文件夹移入临时文件夹，避免与用户文件混在一起。
+// 没能移动时仍可下载，保留在原位置，避免误删。
+func (r *Resolver) tidy(ctx context.Context, ids []string) string {
 	for attempt := 0; ; attempt++ {
 		dir, err := r.tempDir(ctx, true)
 		if err == nil {
 			err = r.c.drive(ctx, http.MethodPost, "/drive/v1/files:batchMove", nil,
 				map[string]any{"ids": ids, "to": map[string]string{"parent_id": dir}}, nil)
 		}
-		if err == nil || ctx.Err() != nil {
-			return
+		if err == nil {
+			return dir
+		}
+		if ctx.Err() != nil {
+			return ""
 		}
 		r.mu.Lock()
 		r.dir = "" // 文件夹可能被你删了：重新找、找不到就新建
 		r.mu.Unlock()
 		if attempt > 0 || kindOf(err) == "" {
 			log.Printf("把 PikPak 临时文件挪进「%s」失败：%v", tempDirName, err)
-			return
+			return ""
 		}
 	}
 }
@@ -610,7 +706,7 @@ func (c *client) list(ctx context.Context, parent string, dirs bool) ([]own, err
 
 // tempDir 找到（或创建）临时文件夹，返回它的 ID。
 func (r *Resolver) tempDir(ctx context.Context, create bool) (string, error) {
-	user := r.c.user()
+	user := r.c.user(ctx)
 	r.mu.Lock()
 	id, who := r.dir, r.dirUser
 	r.mu.Unlock()
@@ -661,73 +757,81 @@ func (r *Resolver) Finish(ctx context.Context, raw json.RawMessage) error {
 	if json.Unmarshal(raw, &ts) != nil {
 		return nil
 	}
-	if early := r.c.plan.drop(r.c.user(), ts); ts.Temp == "" {
-		ts.Temp = early // 和别的文件一起存好了，还没轮到就删了任务（或者最后没用上）
+	ctx = r.c.pinUser(ctx)
+	user := r.c.user(ctx)
+	early, pending := r.c.plan.drop(ts)
+	if ts.Temp == "" && early.id == "" && pending == copyWaiting {
+		// 等待期间让出清理队列。即使重启后没有收到回执，也不能把它当作从未转存。
+		if !ts.AwaitCopy {
+			ts.AwaitCopy = true
+			raw, _ := json.Marshal(ts)
+			if err := engine.PersistSource(ctx, raw); err != nil {
+				return err
+			}
+		}
+		return errors.New("同批转存尚未完成，稍后再核对临时副本")
 	}
-	if ts.Temp == "" { // 转存到一半就删了任务：那一份可能已经存好了
-		id, err := r.resume(ctx, &ts)
-		if err != nil {
+	if ts.Temp == "" && early.id != "" {
+		ts.Temp, ts.TempDir, ts.TempOwner, ts.Confirmed, ts.AwaitCopy = early.id, early.dir, early.owner, true, false
+		raw, _ := json.Marshal(ts)
+		if err := engine.PersistSource(ctx, raw); err != nil {
 			return err
 		}
-		if ts.Temp = id; id == "" {
-			return nil
+	}
+	if ts.Temp == "" && ts.Task == "" && ts.Asked == 0 {
+		if ts.AwaitCopy || pending == copyUncertain {
+			r.c.plan.forget(ts)
+			return staging.ErrRetained
 		}
-	}
-	if err := r.trash(ctx, ts.Temp); err != nil {
-		return err // 没登录、连不上：留着，以后再清理
-	}
-	r.c.plan.forget(r.c.user(), ts)
-	return nil
-}
-
-// Sweep 把临时文件夹里没有任务要用、而且放了很久的残留文件放进回收站。
-func (r *Resolver) Sweep(ctx context.Context, referenced []json.RawMessage) error {
-	if !r.c.loggedIn() {
 		return nil
 	}
-	dir, err := r.tempDir(ctx, false)
-	if err != nil || dir == "" {
-		return err
+	// 删除任务不触发转存恢复或移动。尚未观察到结果时，文件可能已被用户另作他用。
+	if !ts.Confirmed || ts.TempOwner == "" || ts.Temp == "" {
+		return staging.ErrRetained
 	}
-	var refs []taskSource
-	for _, raw := range referenced {
-		var ts taskSource
-		if json.Unmarshal(raw, &ts) == nil {
-			refs = append(refs, ts)
+	if user != ts.TempOwner || r.c.accounts.Expired(share.PikPak) {
+		return staging.ErrAccountChanged
+	}
+	err := r.cleanCopy(ctx, ts)
+	if err != nil && !errors.Is(err, staging.ErrRetained) {
+		return err // 没登录、连不上：留着，以后再清理
+	}
+	r.c.plan.forget(ts)
+	return err
+}
+
+func (r *Resolver) cleanCopy(ctx context.Context, ts taskSource) error {
+	if ts.TempDir == "" || ts.Temp == ts.File || ts.Temp == ts.TempDir {
+		return staging.ErrRetained
+	}
+	var f own
+	if err := r.c.drive(ctx, http.MethodGet, "/drive/v1/files/"+url.PathEscape(ts.Temp), url.Values{"usage": {"FETCH"}}, nil, &f); err != nil {
+		if gone(err) {
+			return nil
 		}
+		return driveErr(err)
 	}
-	files, err := r.c.list(ctx, dir, false)
+	if f.Trashed {
+		return nil
+	}
+	if f.Kind != "drive#file" || f.ID != ts.Temp || f.Parent != ts.TempDir {
+		return staging.ErrRetained
+	}
+	dirs, err := r.c.list(ctx, "", true)
 	if err != nil {
 		return err
 	}
-	var stale []string
-	for _, f := range files {
-		if f.isDir() || f.Trashed || !f.old(time.Now().Add(-sweepAge)) {
-			continue
-		}
-		used := false
-		for _, ts := range refs { // 和别的文件一起存好、还没轮到下的，任务里还没记它的 ID
-			used = used || ts.Temp == f.ID || f.from(ts) || f.same(ts)
-		}
-		if !used {
-			stale = append(stale, f.ID)
-		}
+	if !slices.ContainsFunc(dirs, func(d own) bool { return d.ID == ts.TempDir && d.isDir() && d.Name == tempDirName && !d.Trashed }) {
+		return staging.ErrRetained
 	}
-	if len(stale) == 0 {
-		return nil
+	if r.c.accounts.Expired(share.PikPak) {
+		return staging.ErrAccountChanged
 	}
-	return r.trash(ctx, stale...)
+	return r.trash(ctx, ts.Temp)
 }
 
-// old 看文件是不是在 t 以前就放在那里了（几个时间里最晚的那个，有一个看不懂就当不是）。
-func (f *own) old(t time.Time) bool {
-	for _, s := range []string{f.Created, f.Changed} {
-		if at, err := time.Parse(time.RFC3339, s); s != "" && (err != nil || at.After(t)) {
-			return false
-		}
-	}
-	return f.Created != ""
-}
+// Sweep 共享目录里没有任务回执，不能按时间或本机的任务列表删除。只由 Finish 定向清理。
+func (*Resolver) Sweep(context.Context, []json.RawMessage) error { return nil }
 
 // freeVideo：没登录的人能看全多长的视频（秒）。
 const freeVideo = 120

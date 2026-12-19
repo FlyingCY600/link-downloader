@@ -1,6 +1,11 @@
 package com.videodl.app
 
+import android.content.res.Configuration
+import android.os.Build
+import android.view.ViewTreeObserver
+import android.view.WindowInsets
 import android.view.WindowManager
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -22,6 +27,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -98,16 +104,49 @@ internal fun ClipDialog(item: VideoItem, vm: MainViewModel) {
         dismissButton = { TextButton(onClick = { vm.clipItem = null }) { Text("取消", color = P.text2) } })
 }
 
-/** 放在弹窗里面：键盘弹出来时，弹窗缩到键盘上面，按钮一直看得见，中间放不下的可以滚动。
- *  Compose 的弹窗默认只往上挪、不变矮，系统字体很大时，下面的按钮会被键盘盖住。
- *  横屏、分屏时键盘上面只剩一条，缩了连正在填的那一格都看不见，照原来的 */
-@Suppress("DEPRECATION")             // 系统说新写法是自己算键盘多高，弹窗里这个照样管用
+/** 横屏悬浮输入法不占底边，系统也不提供浮窗坐标。给常见的右侧布局留空间。 */
+internal fun keyboardOffset(width: Int, dialog: Int, left: Int, landscape: Boolean, visible: Boolean, bottom: Int): Int {
+    if (!landscape || !visible || bottom != 0 || dialog <= 0 || dialog >= width) return 0
+    val room = ((width - dialog) / 2 - left).coerceAtLeast(0)
+    return -minOf(width / 5, room)
+}
+
+/** 保留普通键盘的纵向避让。横屏高度很小时不再压缩输入区。 */
+@Suppress("DEPRECATION")
 @Composable
-private fun FitAboveKeyboard() {
+internal fun FitAboveKeyboard() {
     val window = (LocalView.current.parent as? DialogWindowProvider)?.window ?: return
-    val tall = LocalConfiguration.current.screenHeightDp >= 480
+    val config = LocalConfiguration.current
+    val tall = config.screenHeightDp >= 480
     SideEffect {
         window.setSoftInputMode(if (tall) WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE else WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED)
+    }
+    if (Build.VERSION.SDK_INT < 30 || config.orientation != Configuration.ORIENTATION_LANDSCAPE) return
+    val host = LocalActivity.current?.window?.decorView ?: return
+    DisposableEffect(window, host) {
+        val dialog = window.decorView
+        val original = window.attributes.x
+        val gap = (16 * host.resources.displayMetrics.density).toInt()
+        val ime = WindowInsets.Type.ime()
+        val safe = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+        // 悬浮键盘出现和收起时窗口尺寸可能不变。只在位置变化时才通知系统重新布局。
+        val listener = ViewTreeObserver.OnPreDrawListener {
+            val outer = host.rootWindowInsets
+            val inner = dialog.rootWindowInsets
+            val visible = inner?.isVisible(ime) == true || outer?.isVisible(ime) == true
+            val bottom = maxOf(inner?.getInsets(ime)?.bottom ?: 0, outer?.getInsets(ime)?.bottom ?: 0)
+            val left = (outer?.getInsets(safe)?.left ?: 0) + gap
+            val x = original + keyboardOffset(host.width, dialog.width, left, host.width > host.height, visible, bottom)
+            if (window.attributes.x != x) window.attributes = window.attributes.apply { this.x = x }
+            true
+        }
+        val observer = dialog.viewTreeObserver
+        observer.addOnPreDrawListener(listener)
+        onDispose {
+            val current = if (observer.isAlive) observer else dialog.viewTreeObserver
+            if (current.isAlive) current.removeOnPreDrawListener(listener)
+            if (window.attributes.x != original) window.attributes = window.attributes.apply { x = original }
+        }
     }
 }
 

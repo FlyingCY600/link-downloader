@@ -16,23 +16,25 @@ import (
 
 	"pandl/internal/account"
 	"pandl/internal/engine"
+	"pandl/internal/provider/staging"
 	"pandl/internal/share"
 )
 
 // fakeDrive 在假百度上再加一个「自己的网盘」：转存、列文件、查空间、删除。
 type fakeDrive struct {
 	*fakeBaidu
-	mu        sync.Mutex
-	files     map[string]*dfile // 路径 → 文件
-	dirs      map[string]bool
-	total     int64
-	next      int64
-	mode      string // 分享下载接口怎么回：client = 只给客户端用的加密数据；captcha = 要验证码；空 = 正常给地址
-	transfer  int    // 转存接口返回的错误码
-	calls     []string
-	size      int64 // 分享里文件的大小（转存后占的空间）
-	lastDlink string
-	badSigns  int // 再签几次坏地址
+	mu           sync.Mutex
+	files        map[string]*dfile // 路径 → 文件
+	dirs         map[string]bool
+	total        int64
+	next         int64
+	mode         string // 分享下载接口怎么回：client = 只给客户端用的加密数据；captcha = 要验证码；空 = 正常给地址
+	transfer     int    // 转存接口返回的错误码
+	calls        []string
+	size         int64 // 分享里文件的大小（转存后占的空间）
+	lastDlink    string
+	badSigns     int          // 再签几次坏地址
+	beforeDelete func(string) // 服务端按路径删除前，模拟另一设备换入同名文件
 }
 
 type dfile struct {
@@ -188,6 +190,9 @@ func newFakeDrive(t *testing.T) (*fakeDrive, *Resolver, *account.Store) {
 				var ps []string
 				_ = json.Unmarshal([]byte(r.PostForm.Get("filelist")), &ps)
 				for _, p := range ps {
+					if d.beforeDelete != nil {
+						d.beforeDelete(p)
+					}
 					delete(d.files, p)
 				}
 				js(w, map[string]any{"errno": 0, "taskid": 1})
@@ -215,7 +220,7 @@ func temp(t *testing.T, raw json.RawMessage) taskSource {
 	return ts
 }
 
-// 非会员的大文件：转存到自己网盘 → 下载 → 删掉；暂停后继续不重复转存
+// 非会员的大文件：转存到自己网盘，暂停后复用，完成后保留副本。
 func TestBigFileViaDrive(t *testing.T) {
 	d, r, _ := newFakeDrive(t)
 	d.mode = "client"
@@ -230,23 +235,27 @@ func TestBigFileViaDrive(t *testing.T) {
 	if ts.TempPath != tempDir+"/测试.bin" || ts.TempFsID != "1001" || src.MaxConns != 1 || src.Size != d.size || src.URL != d.srv.URL+"/real/file" {
 		t.Fatalf("来源不对：%+v %+v", ts, src)
 	}
-	if len(phases) == 0 || !strings.Contains(phases[0], "转存") || !d.dirs[tempDir] || len(d.dirs) != 1 {
+	if len(phases) == 0 || !strings.Contains(phases[0], "转存") || !strings.Contains(phases[0], "手动核对") || !d.dirs[tempDir] || len(d.dirs) != 1 {
 		t.Fatalf("阶段 %v，文件夹 %v", phases, d.dirs)
 	}
 	// 继续下：接着用同一个临时文件
 	if _, err := r.Resolve(ctx, src.Persist, true); err != nil || d.count("/share/transfer") != 1 || d.lastDlink != ts.TempPath {
 		t.Fatalf("继续时不该重新转存：%v，转存 %d 次", err, d.count("/share/transfer"))
 	}
-	if err := r.Finish(ctx, src.Persist); err != nil {
-		t.Fatal(err)
+	if r.StagedBytes() != 0 || r.space.Busy() != 0 {
+		t.Fatal("恢复下载不能将保留的副本登记为即将释放")
 	}
-	if len(d.files) != 1 || d.files["/我的资料.zip"] == nil {
-		t.Fatalf("应该只删临时文件：%v", d.files)
+	before, copyFile, neighbor := len(d.calls), d.files[ts.TempPath], d.files["/我的资料.zip"]
+	for range 2 {
+		if err := r.Finish(ctx, src.Persist); !errors.Is(err, staging.ErrRetained) {
+			t.Fatalf("需提示副本保留：%v", err)
+		}
 	}
-	if err := r.Finish(ctx, src.Persist); err != nil {
-		t.Fatal("已经删过的再清理一次不该报错：", err)
+	if len(d.files) != 2 || d.files[ts.TempPath] != copyFile || d.files["/我的资料.zip"] != neighbor || len(d.calls) != before {
+		t.Fatal("完成后不应再请求网盘，原件和临时副本应保留")
 	}
 	// 临时文件被用户删了：重新转存一次；第二次不会再建一个带编号的文件夹
+	delete(d.files, ts.TempPath)
 	src, err = r.Resolve(ctx, src.Persist, false)
 	if err != nil || temp(t, src.Persist).TempFsID != "1002" || len(d.dirs) != 1 {
 		t.Fatalf("临时文件没了应该重新转存：%v %v", err, d.dirs)
@@ -263,7 +272,7 @@ func TestBadSignRetried(t *testing.T) {
 	d.badSigns = 9
 	src, err := r.Resolve(context.Background(), task(d.size, "222"), false)
 	if err == nil || src == nil || temp(t, src.Persist).TempPath == "" {
-		t.Fatal("一直拿不到地址：要报错，也要记下临时文件，以后好删：", err)
+		t.Fatal("一直拿不到地址：要报错，也要记下临时文件，方便重试时继续使用：", err)
 	}
 }
 
@@ -306,14 +315,14 @@ func TestOwnShare(t *testing.T) {
 	}
 }
 
-// 空间不够：说清楚差多少；比整个网盘还大的说要扩容；别的任务留下的临时文件也提一下
+// 空间不够时说明差多少，不能承诺会自动清理。
 func TestDriveFull(t *testing.T) {
 	d, r, _ := newFakeDrive(t)
 	d.mode = "client"
 	ctx := context.Background()
 	d.files["/电影.mkv"] = &dfile{1, 18 << 30, 0}
 	_, err := r.Resolve(ctx, task(5<<30, "222"), false)
-	for _, want := range []string{"百度网盘剩余空间不足", "这个文件 5.00 GB", "只剩 2.00 GB", "腾出至少 3.00 GB", "下完自动删"} {
+	for _, want := range []string{"百度网盘剩余空间不足", "这个文件 5.00 GB", "只剩 2.00 GB", "腾出至少 3.00 GB", "核对"} {
 		if !engine.IsPermanent(err) || !strings.Contains(fmt.Sprint(err), want) {
 			t.Fatalf("应该说明「%s」：%v", want, err)
 		}
@@ -326,13 +335,13 @@ func TestDriveFull(t *testing.T) {
 	}
 	d.dirs[tempDir] = true
 	d.files[tempDir+"/暂停的.mkv"] = &dfile{2, 1 << 30, 0}
-	if _, err := r.Resolve(ctx, task(5<<30, "222"), false); err == nil || !strings.Contains(err.Error(), "1 个没下完的任务") {
+	if _, err := r.Resolve(ctx, task(5<<30, "222"), false); err == nil || strings.Contains(err.Error(), "自动删") || strings.Contains(err.Error(), "没下完的任务") {
 		t.Fatal(err)
 	}
 }
 
-// 网盘放不下两个：第二个等第一个下完、删掉以后再转存
-func TestBigFilesTakeTurns(t *testing.T) {
+// 放不下第二个时即刻提示；下载完成不会腾出网盘空间，用户手动清理后才能重试。
+func TestBigFilesRequireManualSpace(t *testing.T) {
 	d, r, _ := newFakeDrive(t)
 	d.mode = "client"
 	d.size = 15 << 30
@@ -342,33 +351,25 @@ func TestBigFilesTakeTurns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waiting := make(chan string, 20)
-	ctx2 := engine.WithPhaseReporter(context.Background(), func(s string) { waiting <- s })
-	got := make(chan error, 1)
-	go func() { _, err := r.Resolve(ctx2, task(d.size, "222"), false); got <- err }()
-	for s := range waiting {
-		if strings.Contains(s, "等前面的文件下完") {
-			break
-		}
+	ts := temp(t, first.Persist)
+	if r.space.Busy() != 0 || r.StagedBytes() != 0 {
+		t.Error("转存的副本不能登记为即将释放")
 	}
-	select {
-	case err := <-got:
-		t.Fatal("第一个还没下完：", err)
-	case <-time.After(100 * time.Millisecond):
+	ctx2, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := r.Resolve(ctx2, task(d.size, "222"), false); !engine.IsPermanent(err) || !strings.Contains(err.Error(), "空间不足") {
+		t.Fatalf("不应等待其他下载结束：%v", err)
 	}
-	if err := r.Finish(ctx, first.Persist); err != nil {
-		t.Fatal(err)
+	if err := r.Finish(ctx, first.Persist); !errors.Is(err, staging.ErrRetained) || d.files[ts.TempPath] == nil {
+		t.Fatalf("不应自动清理第一个副本：%v", err)
 	}
-	select {
-	case err := <-got:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("第一个删掉以后，第二个没有接着转存")
+	if _, err := r.Resolve(ctx2, task(d.size, "222"), false); !engine.IsPermanent(err) || !strings.Contains(err.Error(), "空间不足") {
+		t.Fatalf("完成后仍然没有空间：%v", err)
 	}
-	if len(d.files) != 1 {
-		t.Fatal(d.files)
+	delete(d.files, ts.TempPath)
+	next, err := r.Resolve(ctx2, task(d.size, "222"), false)
+	if err != nil || temp(t, next.Persist).TempFsID == ts.TempFsID || len(d.files) != 1 || d.count("/share/transfer") != 2 {
+		t.Fatalf("手动腾出空间后应能正常转存：%v", err)
 	}
 }
 
@@ -416,8 +417,8 @@ func TestTransferErrors(t *testing.T) {
 	}
 }
 
-// 删除前再核对：不在临时文件夹里的、编号对不上的都不删
-func TestFinishOnlyDeletesOurs(t *testing.T) {
+// 旧记录、缺失归属信息和目录外的文件一律不能按路径清理。
+func TestFinishLeavesLegacyFiles(t *testing.T) {
 	d, r, _ := newFakeDrive(t)
 	ctx := context.Background()
 	d.dirs[tempDir] = true
@@ -427,15 +428,137 @@ func TestFinishOnlyDeletesOurs(t *testing.T) {
 		{TempPath: "/重要.zip", TempFsID: "5"},
 		{TempPath: tempDir + "/../重要.zip", TempFsID: "5"},
 		{TempPath: tempDir + "/a.bin", TempFsID: "999"},
+		{TempPath: tempDir + "/a.bin", TempFsID: "6"},
+		{TempPath: tempDir + "/a.bin"},
 		{},
 	} {
 		raw, _ := json.Marshal(ts)
-		if err := r.Finish(ctx, raw); err != nil {
-			t.Error(ts, err)
-		}
+		_ = r.Finish(ctx, raw)
 	}
 	if len(d.files) != 2 || d.count("filemanager") != 0 {
 		t.Fatal("删了不该删的：", d.files)
+	}
+}
+
+func TestFinishPreservesReplacementAfterMeta(t *testing.T) {
+	d, r, _ := newFakeDrive(t)
+	d.mode = "client"
+	ctx := context.Background()
+	src, err := r.Resolve(ctx, task(d.size, "222"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := temp(t, src.Persist)
+	original := d.files[ts.TempPath]
+	if original == nil || fmt.Sprint(original.id) != ts.TempFsID {
+		t.Fatal("未创建本任务的副本")
+	}
+	neighbor := &dfile{77, original.size, original.mtime}
+	replacement := &dfile{78, original.size, original.mtime}
+	moved := tempDir + "/已移开的副本.bin"
+	const other = tempDir + "/别的任务.bin"
+	d.files[other] = neighbor
+	checks := d.count("filemetas")
+	d.beforeDelete = func(path string) {
+		if path == ts.TempPath {
+			// 此时客户端已核对完 fsid，删除请求只有路径。新文件大小和修改时间也一样。
+			d.files[moved], d.files[path] = d.files[path], replacement
+		}
+	}
+	err = r.Finish(ctx, src.Persist)
+	if d.files[other] != neighbor {
+		t.Fatal("邻居被改动")
+	}
+	if d.files[moved] != nil {
+		if d.files[moved] != original || d.files[ts.TempPath] != replacement {
+			t.Fatalf("核对编号后换入的同名文件被误删：核对 %d 次，按路径删除 %d 次，Finish 返回 %v",
+				d.count("filemetas")-checks, d.count("filemanager"), err)
+		}
+	} else if d.files[ts.TempPath] != original {
+		t.Fatal("原副本被改动")
+	}
+	if !errors.Is(err, staging.ErrRetained) || d.count("filemanager") != 0 {
+		t.Fatalf("必须保留并提示手动核对，禁止按路径删除：%v", err)
+	}
+}
+
+func TestResumePreservesSameNameReplacement(t *testing.T) {
+	d, r, _ := newFakeDrive(t)
+	d.mode = "client"
+	ctx := context.Background()
+	first, err := r.Resolve(ctx, task(d.size, "222"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := temp(t, first.Persist)
+	copyFile := d.files[old.TempPath]
+	replacement := &dfile{79, copyFile.size, copyFile.mtime}
+	const moved = tempDir + "/其他设备移走的副本.bin"
+	d.files[moved], d.files[old.TempPath] = copyFile, replacement
+	second, err := r.Resolve(ctx, first.Persist, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := temp(t, second.Persist)
+	if next.TempPath == old.TempPath || next.TempFsID == old.TempFsID || d.lastDlink != next.TempPath {
+		t.Fatalf("续传不能误用换入的同名文件：%+v", next)
+	}
+	for _, raw := range []json.RawMessage{first.Persist, second.Persist} {
+		if err := r.Finish(ctx, raw); !errors.Is(err, staging.ErrRetained) {
+			t.Fatal("应提示核对保留的副本", err)
+		}
+	}
+	if d.count("filemanager") != 0 || d.files[moved] != copyFile || d.files[old.TempPath] != replacement || d.files[next.TempPath] == nil {
+		t.Fatal("续传或善后改动了网盘里的其他文件")
+	}
+}
+
+func TestRetainedCopyDoesNotBlockQueue(t *testing.T) {
+	d, r, _ := newFakeDrive(t)
+	d.mode = "client"
+	d.size = 15 << 30 // 仅模拟额度；传输内容仍为小样本。
+	src, err := r.Resolve(context.Background(), task(d.size, "222"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := temp(t, src.Persist)
+	// 即便旧版本也会因为大小不符保留这份文件。不能误认为等待即可腾出空间。
+	d.files[ts.TempPath].size++
+	if err := r.Finish(context.Background(), src.Persist); !errors.Is(err, staging.ErrRetained) {
+		t.Fatalf("需保留并说明：%v", err)
+	}
+	if busy := r.StagedBytes(); busy != 0 {
+		t.Errorf("保留的副本不能计入下完会释放的空间，实际 %d", busy)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err = r.Resolve(ctx, task(d.size, "222"), false)
+	if !engine.IsPermanent(err) || !strings.Contains(err.Error(), "空间不足") {
+		t.Fatalf("应提示空间不足，不能一直等待：%v", err)
+	}
+	if d.count("/share/transfer") != 1 || d.files[ts.TempPath] == nil || d.count("filemanager") != 0 {
+		t.Fatal("空间不足时不应重复转存或按路径清理")
+	}
+}
+
+func TestFinishPreservesCopiesAcrossAccounts(t *testing.T) {
+	d, r, store := newFakeDrive(t)
+	d.mode = "client"
+	ctx := context.Background()
+	src, err := r.Resolve(ctx, task(d.size, "222"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := temp(t, src.Persist)
+	acc, _ := store.Get(share.Baidu)
+	store.SetExpired(acc)
+	if err := r.Finish(ctx, src.Persist); !errors.Is(err, staging.ErrRetained) || d.count("filemanager") != 0 {
+		t.Error("已失效的登录不应发起清理")
+	}
+	acc.UID = "2"
+	_ = store.Put(acc)
+	if err := r.Finish(ctx, src.Persist); !errors.Is(err, staging.ErrRetained) || d.files[ts.TempPath] == nil || d.count("filemanager") != 0 {
+		t.Fatal("更换账号后不可按同名同编号删除")
 	}
 }
 
@@ -446,11 +569,12 @@ func TestSweep(t *testing.T) {
 		t.Fatal("没有临时文件夹时什么都不用做：", err)
 	}
 	d.dirs[tempDir] = true
-	old := time.Now().Add(-sweepAge - time.Hour).Unix()
+	old := time.Now().Add(-48 * time.Hour).Unix()
 	d.files["/旧的.zip"] = &dfile{1, 1, old}
 	d.files[tempDir+"/在用.bin"] = &dfile{2, 1, old}
 	d.files[tempDir+"/刚存的.bin"] = &dfile{3, 1, time.Now().Unix()}
 	d.files[tempDir+"/残留.bin"] = &dfile{4, 1, old}
+	d.files[tempDir+"/未知.bin"] = &dfile{5, 1, 0}
 	raw, _ := json.Marshal(taskSource{TempPath: tempDir + "/在用.bin", TempFsID: "2"})
 	if err := r.Sweep(ctx, []json.RawMessage{raw}); err != nil {
 		t.Fatal(err)
@@ -460,15 +584,15 @@ func TestSweep(t *testing.T) {
 		left = append(left, strings.TrimPrefix(p, tempDir))
 	}
 	slices.Sort(left)
-	if strings.Join(left, " ") != "/刚存的.bin /在用.bin /旧的.zip" {
+	if strings.Join(left, " ") != "/刚存的.bin /在用.bin /旧的.zip /未知.bin /残留.bin" || d.count("filemanager") != 0 {
 		t.Fatal(left)
 	}
 	_ = store.Delete(share.Baidu)
 	if err := r.Sweep(ctx, nil); err != nil {
 		t.Fatal("没登录时不该报错：", err)
 	}
-	if err := r.Finish(ctx, raw); err == nil || errors.Is(err, errGone) {
-		t.Fatal("没登录时要留着以后再删")
+	if err := r.Finish(ctx, raw); !errors.Is(err, staging.ErrRetained) {
+		t.Fatal("没登录时也应提示保留，不重试按路径删除")
 	}
 	_ = bytes.MinRead
 }
@@ -480,8 +604,14 @@ func TestStage(t *testing.T) {
 	ctx := context.Background()
 	p := New(d.srv.Client(), store)
 	st, err := (&session{p: p, uk: "222"}).Stage(ctx)
-	if err != nil || !st.Need || st.Free != 15<<30 || st.Total != 20<<30 || st.Min != directMax {
+	if err != nil || !st.Need || st.Free != 15<<30 || st.Total != 20<<30 || st.Min != directMax || st.Busy != 0 {
 		t.Fatalf("%+v %v", st, err)
+	}
+	if text, _ := st.Note([]int64{10 << 30, 10 << 30}, 0); !strings.Contains(text, "手动核对") || strings.Contains(text, "自动删") || strings.Contains(text, "清空回收站") {
+		t.Fatalf("批量下载提醒不正确：%s", text)
+	}
+	if text, warn := st.Note([]int64{16 << 30}, 0); !warn || !strings.Contains(text, "核对并清理") {
+		t.Fatalf("剩余空间不足时要提醒手动核对：%s", text)
 	}
 	if st, err = (&session{p: p, uk: "1100861949715"}).Stage(ctx); err != nil || st.Need || st.Slow == "" {
 		t.Fatalf("自己的分享不用转存，但也限速：%+v %v", st, err)

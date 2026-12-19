@@ -14,17 +14,13 @@ import (
 
 	"pandl/internal/account"
 	"pandl/internal/engine"
-	"pandl/internal/share"
+	"pandl/internal/provider/staging"
 )
 
 // 临时转存：分享者的提取流量不够（5113）时，先把文件转存到自己网盘的临时文件夹，
-// 再按“下载自己的文件”下载，下完删除（进 123 回收站）。
+// 再按“下载自己的文件”下载。网盘未确认转存目标 ID 时不自动删除。
 
 const tempDirName = "PanDL临时转存（可删除）"
-
-// 残留文件超过多久没被任何任务引用就清理掉。同一个账号的手机版、电脑版共用这个文件夹，互相看不到对方在下什么，
-// 限速的时候一个文件能下大半天，所以给得比较宽。
-const sweepAge = 24 * time.Hour
 
 // codeNoTraffic 是“分享者提取流量不足”的错误码；下载自己网盘里的文件时也用它，意思是“自用下载流量不足”。
 const codeNoTraffic = 5113
@@ -96,7 +92,8 @@ func (r *Resolver) transfer(ctx context.Context, token, uid string, ts taskSourc
 	case <-ctx.Done():
 		return ts, ctx.Err()
 	}
-	engine.ReportPhase(ctx, "分享者的提取流量不够，正在临时转存到你的网盘")
+	engine.ReportPhase(ctx, "分享者的提取流量不够，正在临时转存到你的网盘，下载后请自行核对临时副本")
+	ts.TempOwner = staging.Owner(uid)
 	dir, err := r.tempDir(ctx, token, uid, true)
 	if err != nil {
 		return ts, err
@@ -141,7 +138,7 @@ func (r *Resolver) saveTo(ctx context.Context, token string, ts taskSource, dir 
 	if err := r.waitSave(ctx, token, taskID); err != nil {
 		return ts, err
 	}
-	// 在临时文件夹里按 etag 找到本次新增的文件；序列化避免两个任务互相认领。
+	// 同一台设备串行转存，其他设备仍可能并发新增。唯一匹配只用来下载，不能用来清理。
 	items, err := r.listDir(ctx, token, dir)
 	if err != nil {
 		return ts, err
@@ -149,12 +146,15 @@ func (r *Resolver) saveTo(ctx context.Context, token string, ts taskSource, dir 
 	var found *ownFile
 	for i := range items {
 		it := &items[i]
-		if !existing[it.FileID] && it.Type == 0 && strings.EqualFold(it.Etag, ts.Etag) && (found == nil || it.FileID > found.FileID) {
+		if !existing[it.FileID] && it.FileID > 0 && it.Type == 0 && ts.Etag != "" && strings.EqualFold(it.Etag, ts.Etag) && (it.Size == 0 || it.Size == ts.Size) {
+			if found != nil && found.FileID != it.FileID {
+				return ts, engine.Permanent(errors.New("网盘同时新增了多份相同文件，无法确认转存结果，请先核对网盘里的临时副本"))
+			}
 			found = it
 		}
 	}
 	if found == nil {
-		return ts, errors.New("转存未产生可独立清理的新文件；可能有同内容文件正在下载，请等待该任务结束后重试")
+		return ts, errors.New("未找到本次转存的新文件，可能有同内容文件正在下载，请等待该任务结束后重试")
 	}
 	ts.TempFileID, ts.TempS3KeyFlag = found.FileID, found.S3KeyFlag
 	persist, _ := json.Marshal(ts)
@@ -339,51 +339,14 @@ func (r *Resolver) trash(ctx context.Context, token string, files []ownFile) err
 	return nil
 }
 
-// Finish 删除临时转存的文件（没有转存过时什么也不做，绝不删除分享者或你自己的原文件）。
-func (r *Resolver) Finish(ctx context.Context, raw json.RawMessage) error {
+// Finish 当前转存接口只确认任务状态。列表的前后差集、同名、同内容都不能证明归属。
+func (*Resolver) Finish(_ context.Context, raw json.RawMessage) error {
 	var ts taskSource
 	if err := json.Unmarshal(raw, &ts); err != nil || ts.TempFileID == 0 {
 		return nil
 	}
-	acc, ok := r.accounts.Get(share.Pan123)
-	if !ok || acc.Token == "" {
-		return errors.New("123云盘未登录，稍后再删除临时文件")
-	}
-	return r.trash(ctx, acc.Token, []ownFile{{
-		FileID: ts.TempFileID, FileName: ts.Name, Type: 0, Size: ts.Size, Etag: ts.Etag, S3KeyFlag: ts.TempS3KeyFlag,
-	}})
+	return staging.ErrRetained
 }
 
-// Sweep 删除临时文件夹里没有任务引用、而且放了很久（sweepAge）的残留文件。
-func (r *Resolver) Sweep(ctx context.Context, referenced []json.RawMessage) error {
-	acc, ok := r.accounts.Get(share.Pan123)
-	if !ok || acc.Token == "" {
-		return nil
-	}
-	dir, err := r.tempDir(ctx, acc.Token, acc.UID, false)
-	if err != nil || dir == 0 {
-		return err
-	}
-	keep := map[int64]bool{}
-	for _, raw := range referenced {
-		var ts taskSource
-		if json.Unmarshal(raw, &ts) == nil && ts.TempFileID != 0 {
-			keep[ts.TempFileID] = true
-		}
-	}
-	items, err := r.listDir(ctx, acc.Token, dir)
-	if err != nil {
-		return err
-	}
-	var old []ownFile
-	for _, it := range items {
-		t, err := time.Parse(time.RFC3339, it.UpdateAt)
-		if !keep[it.FileID] && err == nil && time.Since(t) > sweepAge {
-			old = append(old, it)
-		}
-	}
-	if len(old) == 0 {
-		return nil
-	}
-	return r.trash(ctx, acc.Token, old)
-}
+// Sweep 共享目录里没有任务回执，不能按时间或本机的任务列表删除。只由 Finish 定向清理。
+func (*Resolver) Sweep(context.Context, []json.RawMessage) error { return nil }

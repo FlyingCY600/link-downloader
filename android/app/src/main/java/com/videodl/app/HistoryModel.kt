@@ -147,7 +147,10 @@ internal class HistoryModel(private val vm: MainViewModel) {
     }
 
     fun deleteHistory(rec: HistoryRecord) {
-        vm.bridgeJob { PyBridge.historyDelete(rec.id); afterChange() }
+        vm.bridgeJob {
+            PyBridge.historyDelete(rec.id)
+            withContext(Dispatchers.Main) { DownloadRepo.historyRemoved(rec.id); afterChange() }
+        }
     }
 
     /** 清空：下载记录，或者解析记录（全部 / 只清一类） */
@@ -156,7 +159,10 @@ internal class HistoryModel(private val vm: MainViewModel) {
         val kind = historyKind
         vm.bridgeJob {
             if (downloads) PyBridge.historyClear() else PyBridge.parseClear(kind)
-            afterChange()
+            withContext(Dispatchers.Main) {
+                if (downloads) DownloadRepo.historyRemoved()
+                afterChange()
+            }
         }
     }
 

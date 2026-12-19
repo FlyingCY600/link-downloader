@@ -152,7 +152,7 @@ def build(work, out, stamp, compiler, files):
     assets = work / 'assets'
     assets.mkdir()
     (assets / 'build-info.txt').write_bytes(stamp.encode('ascii'))
-    subprocess.run(['go', 'build', '-buildvcs=true', '-tags', 'nowebtorrent,purego_utp', '-trimpath',
+    subprocess.run(['go', 'build', '-buildvcs=true', '-tags', 'nowebtorrent,purego_utp,nosqlite', '-trimpath',
                     '-ldflags', '-s -w', '-o', work / 'pan-engine.exe', './cmd/pan-engine'], cwd=ROOT / 'pan', check=True)
     subprocess.run([sys.executable, '-m', 'PyInstaller', 'build.spec', '--distpath', out, '--workpath', work / 'pyi'],
                    cwd=ROOT, env={**os.environ, 'LD_BUILD': str(work)}, check=True)

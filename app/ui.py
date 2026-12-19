@@ -1316,9 +1316,10 @@ class TagFlow(QLayout):
     """卡片上的一行小标签：放不下的自动换到下一行，不会把卡片撑宽（撑宽了右边的「下载」按钮就跑到窗口外面去了）。
     最后一个宽度策略是 Ignored 的（作者 · 时长 …）占这一行剩下的宽度，剩得太少时也换行。"""
 
-    def __init__(self, spacing=6, tail=90):
+    def __init__(self, spacing=6, tail=90, *, right_from=None):
         super().__init__()
         self._items, self._gap, self._tail = [], spacing, tail
+        self._right_from = right_from
         self._sizes, self._heights = None, {}       # 标签没变时不用每次都重新量（几百张卡片时拖动窗口大小才不卡）
         self.setContentsMargins(0, 0, 0, 0)
 
@@ -1384,12 +1385,17 @@ class TagFlow(QLayout):
                 width = room - x
             lines[-1].append((it, x, width, high))
             x += width + self._gap
-        y = r.y()
+        y, index = r.y(), 0
         for line in lines:
             h = max((high for *_, high in line), default=0)
-            if move:
+            if move and line:
+                # 失败卡片的帮助靠左，其余按钮在各自一行靠右。
+                spare = room - line[-1][1] - line[-1][2]
                 for it, x, width, high in line:
+                    if self._right_from is not None and index >= self._right_from:
+                        x += spare
                     it.setGeometry(QRect(r.x() + x, y + (h - high) // 2, width, high))
+                    index += 1
             y += h + 4
         return max(0, y - 4 - r.y())
 

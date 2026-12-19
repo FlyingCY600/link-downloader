@@ -44,7 +44,7 @@ data class SavedOutput(val uri: String, val role: String, val format: String, va
 }
 
 /** 存到一半失败也保留系统已经返回的 URI。用原图序号和类型区分照片、实况视频。 */
-internal class GalleryProgress {
+internal class GalleryProgress(private val cancelled: () -> Boolean = { false }) {
     private val saved = mutableMapOf<Pair<Int, String>, SavedOutput>()
 
     inline fun save(number: Int, role: String, format: String, unchanged: (SavedOutput) -> Boolean,
@@ -58,6 +58,8 @@ internal class GalleryProgress {
             // 旧的静态图必须配上已保存的那段视频，才抵得上一张动态照片。
             saved[number to "live"]?.takeIf(unchanged)?.let { return listOf(previous, it) }
         }
+        // 核对旧文件可能耗时。取消后连创建新文件的请求也不要发给文档提供方。
+        if (cancelled()) throw java.util.concurrent.CancellationException("已取消")
         // 原件被删或替换时另存，照常让系统处理同名文件。
         return listOf(write().also { saved[key] = it })
     }

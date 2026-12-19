@@ -53,8 +53,10 @@ func (e *FullError) Text(drive string, total int64, leftovers int) string {
 	if e.Free >= 0 {
 		s += fmt.Sprintf("：这个文件 %s，你的网盘只剩 %s", HumanSize(e.Need), HumanSize(e.Free))
 	}
-	s += "。下载前要先临时转存到你的网盘（下完自动删），"
-	if leftovers > 0 {
+	s += "。下载前要先临时转存到你的网盘。"
+	if drive == "百度网盘" {
+		s += "百度临时副本会保留，请手动核对并清理不再需要的副本"
+	} else if leftovers > 0 {
 		s += fmt.Sprintf("网盘里还有 %d 个没下完的任务（暂停、失败的）的临时文件占着空间：先把它们下完，或者删掉那些任务；"+
 			"也可以在%s App 里删掉一些文件", leftovers, drive)
 	} else {
@@ -162,7 +164,8 @@ func (s *Space) Save(ctx context.Context, need int64, free func(context.Context)
 		full := left >= 0 && left < need
 		if !full {
 			var key string
-			if key, err = save(ctx); err == nil {
+			// 保留副本且不提供占位键时，不把这些字节算作即将释放的空间。
+			if key, err = save(ctx); err == nil && !(s.Keeps && key == "") {
 				s.Hold(ctx, key, need)
 			}
 			full = errors.Is(err, ErrFull)

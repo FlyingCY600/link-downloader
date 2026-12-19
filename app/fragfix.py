@@ -278,6 +278,16 @@ def probe(ydl, url, headers):
     return 'down'
 
 
+PRIVATE_KEY = 'This video is DRM protected (EXT-X-KEY without METHOD)'
+
+
+def private_key(manifest):
+    """播放列表里的密钥行不是标准写法（#EXT-X-KEY 里没有 METHOD=）：网站自己的加密，按通用办法解不开。
+    yt-dlp 读到这种行直接出错（KeyError: 'METHOD'），界面上只剩一句「失败：'METHOD'」"""
+    return any(not re.search(r'(?:^|[:,\s])METHOD=', line[10:]) for line in (manifest or '').splitlines()
+               if line.startswith('#EXT-X-KEY'))
+
+
 def install(target):
     """给 yt-dlp 的分片下载器打补丁（整个程序只打一次；更新过的 yt-dlp 内核也一样）"""
     from yt_dlp.downloader import fragment
@@ -419,6 +429,8 @@ def install(target):
         已经下了几十片、接着下的时候，它觉得后面没有了，把半截视频当成下完了"""
         if '#EXT' not in manifest:
             raise DownloadError(f'unable to download video data: {fastdl.PAGE_TEXT}') from fastdl.DownloadFailed(fastdl.PAGE_TEXT)
+        if private_key(manifest):
+            raise DownloadError(PRIVATE_KEY)
         return readable(manifest, *args, **kw)
 
     def _write_ytdl_file(self, ctx):

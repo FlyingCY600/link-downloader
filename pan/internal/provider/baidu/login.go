@@ -317,8 +317,11 @@ func (l *Loginer) Check(ctx context.Context, acc account.Account) (account.Accou
 		return acc, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return acc, fmt.Errorf("查询百度登录状态失败（HTTP %d）", resp.StatusCode)
+	}
 	var r struct {
-		Errno     int `json:"errno"`
+		Errno     *int `json:"errno"`
 		LoginInfo struct {
 			Username string      `json:"username"`
 			UK       json.Number `json:"uk"`
@@ -327,14 +330,17 @@ func (l *Loginer) Check(ctx context.Context, acc account.Account) (account.Accou
 			Bdstoken string      `json:"bdstoken"`
 		} `json:"login_info"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r); err != nil || r.Errno == nil {
 		return acc, errors.New("百度登录状态无法识别")
 	}
-	if r.Errno == -6 {
+	if *r.Errno == -6 {
 		return acc, account.ErrExpired
 	}
-	if r.Errno != 0 {
-		return acc, fmt.Errorf("查询百度登录状态失败（错误码 %d）", r.Errno)
+	if *r.Errno != 0 {
+		return acc, fmt.Errorf("查询百度登录状态失败（错误码 %d）", *r.Errno)
+	}
+	if uid, err := r.LoginInfo.UK.Int64(); err != nil || uid <= 0 {
+		return acc, errors.New("百度没有返回有效的登录账号")
 	}
 	acc.Provider = share.Baidu
 	acc.UID = r.LoginInfo.UK.String()

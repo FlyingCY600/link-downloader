@@ -4,7 +4,7 @@ cd /d "%~dp0"
 rem 第一次运行源码版时先编译网盘引擎（需要 Go）
 if not exist "pan\bin\pan-engine.exe" (
     pushd pan
-    go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o bin\pan-engine.exe .\cmd\pan-engine
+    go build -tags nowebtorrent,purego_utp,nosqlite -trimpath -ldflags "-s -w" -o bin\pan-engine.exe .\cmd\pan-engine
     popd
 )
 start "" ".venv\Scripts\pythonw.exe" "main.py"

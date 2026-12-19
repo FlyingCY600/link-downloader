@@ -28,7 +28,7 @@ from .tg import (  # noqa: F401  （is_tg_url 等给 gui.py 用）
     KIND_ICONS, KIND_NAMES, KINDS, MY_TELEGRAM, NAME, PRIVATE_KINDS, PROVIDER, SAVED_URL, SCAN_BATCH, fmt_count, fmt_dur,
     has_tg_link, is_tg_url, item_meta, link_key, peer_label, safe_dir_name, system_proxy,
 )
-from .pan_ui import _button, _clear, _label, pixmap_from_data_uri, reveal
+from .pan_ui import _button, _clear, _label, _repeat_download, pixmap_from_data_uri, reveal
 from .theme import c
 from .ui import Card, Chip, IconButton, PlatformTag, SelectButton, Spark
 from .widgets import ElidedLabel
@@ -838,7 +838,7 @@ class TgCard(Card):
         m.exec(pos)
 
     # ---- 下载
-    def download(self):
+    def download(self, *, repeat=''):
         if self.adding:
             return
         picked = self.picked()
@@ -846,7 +846,7 @@ class TgCard(Card):
             self.win.notify('还没有勾选要下载的文件', 'error')
             return
         done_before = [it for it in picked if self.file_state(it) == 'done']
-        if done_before and len(done_before) == len(picked):
+        if not repeat and done_before and len(done_before) == len(picked):
             if not ui.confirm(self.win, '这些文件已经下载过了', f'保存位置里已经有这 {len(picked)} 个文件，'
                               '再下载会另存一份（文件名后面加编号）。', ok='仍然下载'):
                 return
@@ -858,6 +858,7 @@ class TgCard(Card):
         else:
             title = f'{self.title} · {len(picked)} 个文件'
         save_dir = self.save_dir
+        owner = self.win.cloud_account() if self.win.cloud_wanted() else ''
         ids = [it['id'] for it in picked]
 
         def done(r, err):
@@ -869,16 +870,24 @@ class TgCard(Card):
                     self.win.notify('打开太久了，已重新打开，请重新勾选后再点下载', 'error')
                     self.open()
                 else:
-                    self.win.notify(f'添加失败：{err}', 'error')
+                    self.win.notify(f'未能确认添加：{err}', 'error')
                 if shiboken6.isValid(self):
                     self._update_summary()
+                return
+            if r.get('duplicate'):
+                if shiboken6.isValid(self):
+                    self._update_summary()
+                _repeat_download(self, r['duplicate'])
                 return
             added = r.get('added') or []
             errors = r.get('errors') or []
             if added:
                 link = {'id': str((self.res or {}).get('peerId') or ''), 'url': self.share_url()}
-                self.win.pan_new_batch(self if shiboken6.isValid(self) else None, PROVIDER, link, '', title, save_dir,
-                                       added)
+                if not self.win.pan_new_batch(self if shiboken6.isValid(self) else None, PROVIDER, link, '', title,
+                                              save_dir, added, owner=owner):
+                    if shiboken6.isValid(self):
+                        self._update_summary()
+                    return
                 self.win.notify(f'已开始下载 {len(added)} 个文件' + (f'，{len(errors)} 个没加进去' if errors else ''),
                                 'ok' if not errors else 'error')
                 if shiboken6.isValid(self):
@@ -894,7 +903,8 @@ class TgCard(Card):
             if shiboken6.isValid(self):
                 self._update_summary()
 
-        self.req = self.engine.call('tgDownload', {'sessionId': self.session, 'ids': ids, 'saveDir': save_dir}, done)
+        params = {'sessionId': self.session, 'ids': ids, 'saveDir': save_dir, 'repeatBatch': repeat}
+        self.req = self.engine.call('tgDownload', params, done)
 
     def on_tasks_done(self):
         """下载完成后刷新「已下载」标记（只查加入过下载的那几行）。"""

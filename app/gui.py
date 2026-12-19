@@ -187,6 +187,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, StreamSnifferMixin, 
         self.pan: pan.Engine
         self.pan_cards: dict
         self.pan_batches: dict
+        self._pan_receipts: dict[str, int]
         self.pan_views: dict
         self.pan_lines: dict
         self._pan_captchas: set
@@ -1186,7 +1187,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, StreamSnifferMixin, 
         paused = sum(1 for t in tasks if t.status == core.PAUSED)
         speed = sum(t.speed or 0 for t in running if t.status == core.RUNNING)
         pc = self._pan_counts()
-        n_run = len(running) + pc['running']
+        processing = sum(t.status == core.MERGING for t in running)
+        n_run = len(running) - processing + pc['running']
         queued += pc['queued']
         done += pc['done']
         failed += pc['failed']
@@ -1196,15 +1198,24 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, StreamSnifferMixin, 
         if now - self._awake_at > 20 and (speed or any(t.status == core.MERGING for t in running)):
             self._awake_at = now
             proc_job.stay_awake()
+        active = n_run + processing + queued
+        summary = f'下载中 {n_run} 个' if n_run else ''
+        if processing:
+            summary += (' · ' if summary else '') + f'处理中 {processing} 个'
+        if speed:
+            summary += f' · {fmt_speed(speed)}'
         if self.tray:
-            tip = APP_NAME + (f'\n下载中 {n_run} 个' + (f' · {fmt_speed(speed)}' if speed else '') +
-                              (f' · 等待 {queued} 个' if queued else '') if n_run + queued else '')
+            tip = APP_NAME + ('\n' + (summary or '下载中 0 个') +
+                              (f' · 等待 {queued} 个' if queued else '') if active else '')
             if tip != getattr(self, '_tray_tip', None):
                 self._tray_tip = tip
                 self.tray.setToolTip(tip)
         if hidden:
             return
-        parts = [f'下载中 {n_run}', f'等待 {queued}', f'完成 {done}']
+        parts = [f'下载中 {n_run}']
+        if processing:
+            parts.append(f'处理中 {processing}')
+        parts.extend((f'等待 {queued}', f'完成 {done}'))
         if paused:
             parts.append(f'暂停 {paused}')
         if failed:
@@ -1212,13 +1223,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, StreamSnifferMixin, 
         if speed:
             parts.append(fmt_speed(speed))
         self.tasks_status.set_full_text('  ·  '.join(parts) + f'　　保存到 {self.settings.download_dir}')
-        active = n_run + queued
         self.nav_tasks.set_badge(str(active) if active else '')
         if now - self._greet_checked >= 60:      # 问候语：时段变了才换，一分钟看一次就够
             self._greet_checked = now
             self._refresh_greeting()
-        self.parse_status.setText(f'下载中 {n_run} 个 · {fmt_speed(speed)}' if speed else
-                                  (f'下载中 {n_run} 个' if n_run else ''))
+        self.parse_status.setText(summary)
 
     def closeEvent(self, event):
         if getattr(self, '_shutting_down', False):

@@ -348,7 +348,8 @@ private fun YtKeyDialog(vm: MainViewModel, onDone: () -> Unit) {
     androidx.compose.material3.AlertDialog(onDismissRequest = onDone, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
         title = { Text("YouTube Data API v3 密钥", color = P.text, fontSize = 18.sp) },
         text = {
-            Column {
+            FitAboveKeyboard()
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("可选。填了以后用官方接口抓 YouTube 评论：时间、点赞数准确，也更快；每天有免费额度。\n" +
                     "获取：电脑上打开谷歌云控制台（console.cloud.google.com）→ 选一个项目 →「API 和服务」→「库」里启用 " +
                     "YouTube Data API v3 →「凭据」→「创建凭据」→「API 密钥」。\n清空 = 改回内置方式。",

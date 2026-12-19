@@ -21,6 +21,7 @@ import (
 
 	"pandl/internal/account"
 	"pandl/internal/engine"
+	"pandl/internal/provider/staging"
 	"pandl/internal/share"
 )
 
@@ -156,6 +157,9 @@ func (c *client) bearer(ctx context.Context, old string) (string, error) {
 	acc, ok := c.accounts.Get(share.PikPak)
 	if !ok || acc.Token == "" {
 		return "", engine.Permanent(account.NeedLogin(errors.New("还没有登录 PikPak，登录以后会自动接着下")))
+	}
+	if user, ok := ctx.Value(ownerKey{}).(string); ok && (user == "" || user != staging.Owner(acc.UID)) {
+		return "", engine.Permanent(staging.ErrAccountChanged)
 	}
 	until, _ := strconv.ParseInt(acc.Cookies[keyUntil], 10, 64)
 	if acc.Token != old && time.Now().Unix() < until-120 {

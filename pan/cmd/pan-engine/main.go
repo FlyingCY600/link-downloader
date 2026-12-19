@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"pandl/internal/config"
 	"pandl/internal/core"
@@ -88,7 +89,7 @@ func main() {
 	c.Start()
 	s := &server{core: c, out: out, inflight: map[int64]context.CancelFunc{}}
 	s.base, s.stop = context.WithCancel(context.Background())
-	out.send(event{Event: "ready", Data: map[string]any{"version": version, "settings": c.Queue.Settings(), "loginWarning": c.LoginWarning}})
+	out.send(event{Event: "ready", Data: map[string]any{"version": version, "settings": c.Queue.Settings(), "loginWarning": c.LoginWarning, "cleanup": c.Queue.CleanupCounts()}})
 
 	in := bufio.NewReaderSize(os.Stdin, 1<<20)
 	for {
@@ -153,6 +154,7 @@ type request struct {
 	ID     int64           `json:"id"`
 	Method string          `json:"method"`
 	Params json.RawMessage `json:"params"`
+	SendBy int64           `json:"sendBy,omitempty"` // 同机客户端发送截止时间（Unix 毫秒），0 兼容原协议
 }
 
 // params 是所有方法参数的并集（各方法只用到其中几个）。
@@ -165,6 +167,7 @@ type params struct {
 	Entries    []share.Entry    `json:"entries"`
 	SaveDir    string           `json:"saveDir"`
 	Provider   string           `json:"provider"`
+	LoginID    string           `json:"loginId"`
 	QRID       string           `json:"qrId"`
 	Token      string           `json:"token"`
 	ID         string           `json:"id"`
@@ -176,6 +179,8 @@ type params struct {
 	Request    int64            `json:"request"`
 	Sizes      []int64          `json:"sizes"`
 	Folders    int              `json:"folders"`
+	// 下载重复时，仅明确同意再下一份才回传之前的批次编号。
+	RepeatBatch string `json:"repeatBatch"`
 	// Telegram
 	URL      string `json:"url"`
 	Kind     string `json:"kind"`
@@ -200,8 +205,19 @@ type server struct {
 }
 
 func (s *server) handle(req request) {
+	// 读取下一行前就要能找到这条请求。否则同一批到达的 cancel 会先于后台登记。
+	if req.SendBy > 0 && time.Now().UnixMilli() >= req.SendBy {
+		s.reply(req.ID, nil, errors.New("网盘指令已过期，请核对任务状态后重试"))
+		return
+	}
+	ctx, cancel := context.WithCancel(s.base)
+	if req.ID != 0 {
+		s.mu.Lock()
+		s.inflight[req.ID] = cancel
+		s.mu.Unlock()
+	}
 	if methods[req.Method].inline {
-		s.run(req)
+		s.run(ctx, cancel, req)
 		return
 	}
 	var previous, done chan struct{}
@@ -218,22 +234,22 @@ func (s *server) handle(req request) {
 		if previous != nil {
 			<-previous
 		}
-		s.run(req)
+		s.run(ctx, cancel, req)
 	}()
 }
 
-func (s *server) run(req request) {
-	ctx, cancel := context.WithCancel(s.base)
+func (s *server) run(ctx context.Context, cancel context.CancelFunc, req request) {
 	defer cancel()
 	if req.ID != 0 {
-		s.mu.Lock()
-		s.inflight[req.ID] = cancel
-		s.mu.Unlock()
 		defer func() {
 			s.mu.Lock()
 			delete(s.inflight, req.ID)
 			s.mu.Unlock()
 		}()
+	}
+	if err := ctx.Err(); err != nil {
+		s.reply(req.ID, nil, err)
+		return
 	}
 	var p params
 	if len(req.Params) > 0 {
@@ -244,6 +260,9 @@ func (s *server) run(req request) {
 	}
 	var res any
 	err := engine.Guard("引擎请求", func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var err error
 		res, err = s.dispatch(ctx, req.Method, p)
 		return err
@@ -309,7 +328,7 @@ var methods = map[string]method{
 		return s.core.ListShareTree(ctx, p.SessionID, p.IDs)
 	}},
 	"addShareTasks": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
-		return s.core.AddShareTasks(ctx, p.SessionID, p.Entries, p.SaveDir)
+		return s.core.SubmitShareTasks(ctx, p.SessionID, p.Entries, p.SaveDir, p.RepeatBatch)
 	}},
 	"closeShare": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
 		s.core.CloseShare(p.SessionID)
@@ -353,13 +372,19 @@ var methods = map[string]method{
 		return nil, s.core.Queue.Resume(p.ID)
 	}},
 	"pauseMany": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		if p.Provider != "" {
+			return nil, s.core.AfterLogin(p.Provider, p.LoginID, p.IDs, true)
+		}
 		return nil, each(p.IDs, s.core.Queue.Pause)
 	}},
 	"resumeMany": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		if p.Provider != "" {
+			return nil, s.core.AfterLogin(p.Provider, p.LoginID, p.IDs, false)
+		}
 		return nil, each(p.IDs, s.core.Queue.Resume)
 	}},
 	"removeMany": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
-		return nil, s.core.Queue.RemoveMany(ctx, p.IDs, p.DeleteFile)
+		return s.core.Queue.RemoveManyWithReport(ctx, p.IDs, p.DeleteFile)
 	}},
 	"pauseAll": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
 		s.core.Queue.PauseAll()
@@ -467,7 +492,7 @@ var methods = map[string]method{
 		return s.core.Telegram.Thumbs(ctx, p.SessionID, p.IDs)
 	}},
 	"tgDownload": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
-		return s.core.AddTelegramTasks(p.SessionID, p.IDs, p.SaveDir)
+		return s.core.SubmitTelegramTasks(ctx, p.SessionID, p.IDs, p.SaveDir, p.RepeatBatch)
 	}},
 	"tgClose": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
 		s.core.Telegram.CloseSession(p.SessionID)

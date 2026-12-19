@@ -1,5 +1,5 @@
 // Package quark 处理夸克网盘分享链接：校验提取码、列出文件（不需要登录）；
-// 下载时自动“临时转存 → 获取下载地址 → 下载完删除”（夸克只允许下载自己网盘里的文件）。
+// 下载时优先用登录账号直接获取分享下载地址，必要时临时转存。
 package quark
 
 import (
@@ -18,7 +18,7 @@ import (
 	"pandl/internal/share"
 )
 
-const needLoginNote = "夸克网盘需要登录后才能下载（会自动转存到你网盘的临时文件夹，下载完自动删除），请先扫码登录"
+const needLoginNote = "夸克网盘需要登录后才能下载（优先直接下载，必要时临时转存，只清理能核对归属的副本），请先扫码登录"
 
 const expiredNote = "夸克网盘的登录已经失效，重新扫码登录后才能下载"
 
@@ -38,9 +38,9 @@ func (p *Provider) ID() string { return share.Quark }
 
 // fileInfo 是转存时需要的信息。
 type fileInfo struct {
-	FID        string
-	ShareToken string
-	PdirFID    string // 文件在分享里所在文件夹的 fid（根目录为 "0"）。转存时必须对得上，否则校验令牌失败（41020）
+	share.Entry
+	PdirFID string // 文件在分享里所在文件夹的 fid（根目录为 "0"）。转存时必须对得上，否则校验令牌失败（41020）
+	Page    int    // 仅供查找，转存时按 fid 重新核对
 }
 
 type session struct {
@@ -59,7 +59,22 @@ const (
 	pageSize     = 100 // 夸克一页最多给 100 条（_size 填再大也只给 100）
 	pageWorkers  = 8   // 同时读取的页数：4000 多个文件的文件夹一页一页读要 30 秒，8 页一起读 5 秒左右
 	pageAttempts = 3   // 一页最多试几次
+	// 仅限制无总数或超过已报页数后仍不断返回满页的异常情况。
+	maxExtraPages = 1000
 )
+
+var (
+	errDirectoryChanged = errors.New("夸克分享的文件夹内容有变化，未能完整读取，请重新解析")
+	errTooManyPages     = errors.New("夸克一直没有返回目录末页，请稍后重新解析")
+)
+
+// 总数由服务返回，不能用它一次性分配内存，也不能向上取整时溢出。
+func reportedPages(total int) int {
+	if total <= 0 {
+		return 0
+	}
+	return 1 + (total-1)/pageSize
+}
 
 // pageTimeout：一页超过这么久没读完就换个连接重试（以前卡住一页要等 60 秒，然后整个文件夹失败）。测试时改短。
 var pageTimeout = 20 * time.Second
@@ -94,6 +109,9 @@ func listSharePage(ctx context.Context, client *http.Client, cookie, pwdID, stok
 	}
 	if err := json.Unmarshal(r.Data, &d); err != nil {
 		return nil, 0, errors.New("夸克返回的文件列表无法识别")
+	}
+	if len(d.List) > pageSize {
+		return nil, 0, errDirectoryChanged
 	}
 	return d.List, r.Meta.Total, nil
 }
@@ -172,69 +190,107 @@ func (s *session) List(ctx context.Context, dirID string) ([]share.Entry, error)
 	if err != nil {
 		return nil, err
 	}
-	pages := [][]shareItem{first}
-	if len(first) >= pageSize {
-		share.ReportListProgress(ctx, len(first), total, s.toEntries(first, dirID, parentRel))
-		if n := (total + pageSize - 1) / pageSize; n > 1 {
-			rest, err := s.listPages(ctx, dirID, 2, n, len(first), total)
-			if err != nil {
-				return nil, err
-			}
-			pages = append(pages, rest...)
-		}
-		// 没给总数（或总数不准）：最后一页还是满的就接着往后读
-		count := func() (n int) {
-			for _, l := range pages {
-				n += len(l)
-			}
-			return
-		}
-		for page := len(pages) + 1; len(pages[len(pages)-1]) >= pageSize && (total <= 0 || count() < total); page++ {
-			list, _, err := s.listPage(ctx, dirID, page)
-			if err != nil {
-				return nil, err
-			}
-			pages = append(pages, list)
-		}
-	}
 
 	var out []share.Entry
-	seen := map[string]bool{}
-	for _, list := range pages {
-		for _, e := range s.toEntries(list, dirID, parentRel) {
-			if !seen[e.ID] { // 读的过程中文件有变动时，同一项可能出现在相邻两页
-				seen[e.ID] = true
-				out = append(out, e)
+	files := make(map[string]fileInfo)
+	page := 0
+	more := true
+	appendPage := func(items []shareItem) error {
+		page++
+		if page > reportedPages(total)+maxExtraPages && len(items) > 0 {
+			return errTooManyPages
+		}
+		before := len(out)
+		for _, it := range items {
+			if it.FID == "" || it.FID == "0" {
+				return errDirectoryChanged
+			}
+			rel := it.Name
+			if parentRel != "" {
+				rel = parentRel + "/" + it.Name
+			}
+			e := share.Entry{ID: it.FID, Name: it.Name, IsDir: it.Dir, Size: it.Size, Path: rel, ModTime: it.UpdatedAt / 1000}
+			if it.Dir {
+				e.Size = -1
+			}
+			if prev, ok := files[it.FID]; ok {
+				if prev.Entry != e { // 同一编号的内容已经变化，不能拿前后两次的数据拼出一个任务
+					return errDirectoryChanged
+				}
+				continue
+			}
+			files[it.FID] = fileInfo{Entry: e, PdirFID: dirID, Page: page}
+			out = append(out, e)
+		}
+		more = len(items) == pageSize
+		if more && len(out) == before {
+			return errDirectoryChanged
+		}
+		return nil
+	}
+	if err := appendPage(first); err != nil {
+		return nil, err
+	}
+	if more {
+		// 预览期间可以继续展开子目录。文件的转存信息仍须等本次列表完整后才更新。
+		s.mu.Lock()
+		for _, e := range out {
+			if e.IsDir {
+				s.dirs[e.ID] = e.Path
 			}
 		}
+		s.mu.Unlock()
+		share.ReportListProgress(ctx, len(out), total, out[:len(out):len(out)])
 	}
+	for more && (total <= 0 || len(out) < total) {
+		// 有总数时并发读，分批合并。没给总数或相邻页重叠时，按实际读到的不同编号继续找末页。
+		last := min(reportedPages(total), page+4*pageWorkers)
+		if last > page {
+			rest, err := s.listPages(ctx, dirID, page+1, last, len(out), total)
+			if err != nil {
+				return nil, err
+			}
+			for _, items := range rest {
+				if err := appendPage(items); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		items, reported, err := s.listPage(ctx, dirID, page+1)
+		if err != nil {
+			return nil, err
+		}
+		if reported > 0 {
+			if total > 0 && total != reported {
+				return nil, errDirectoryChanged
+			}
+			total = reported
+		}
+		if err := appendPage(items); err != nil {
+			return nil, err
+		}
+		share.ReportListProgress(ctx, len(out), total, nil)
+	}
+	if total > 0 && len(out) != total {
+		return nil, errDirectoryChanged
+	}
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	// 读完后再登记。半途出错或取消时，不能让预览页覆盖上一次完整读取的文件信息。
 	s.mu.Lock()
+	for id, f := range files {
+		if f.IsDir {
+			s.dirs[id] = f.Path
+		}
+		s.files[id] = f
+	}
 	if dirID == "0" && s.title == "" && len(out) > 0 {
 		s.title = out[0].Name
 	}
 	s.mu.Unlock()
 	return out, nil
-}
-
-// toEntries 把一页的内容转成 share.Entry，并记下转存需要的信息。
-func (s *session) toEntries(list []shareItem, dirID, parentRel string) []share.Entry {
-	out := make([]share.Entry, 0, len(list))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, it := range list {
-		rel := it.Name
-		if parentRel != "" {
-			rel = parentRel + "/" + it.Name
-		}
-		e := share.Entry{ID: it.FID, Name: it.Name, IsDir: it.Dir, Size: it.Size, Path: rel, ModTime: it.UpdatedAt / 1000}
-		if it.Dir {
-			e.Size = -1
-			s.dirs[it.FID] = rel
-		}
-		s.files[it.FID] = fileInfo{FID: it.FID, ShareToken: it.ShareToken, PdirFID: dirID}
-		out = append(out, e)
-	}
-	return out
 }
 
 // listPages 同时读取第 from～to 页（最多 pageWorkers 页一起读），按页号顺序返回。
@@ -263,9 +319,13 @@ func (s *session) listPages(ctx context.Context, dirID string, from, to, loaded,
 		go func() {
 			defer wg.Done()
 			for p := range next {
-				list, _, err := s.listPage(ctx, dirID, p)
+				list, reported, err := s.listPage(ctx, dirID, p)
 				if err != nil {
 					cancel(err)
+					continue
+				}
+				if reported > 0 && reported != total {
+					cancel(errDirectoryChanged)
 					continue
 				}
 				mu.Lock()
@@ -327,9 +387,9 @@ func (s *session) TaskSource(e share.Entry) (json.RawMessage, error) {
 	s.mu.Lock()
 	f, ok := s.files[e.ID]
 	s.mu.Unlock()
-	if !ok || e.IsDir {
+	if !ok || e.IsDir || e != f.Entry {
 		return nil, errors.New("找不到这个文件的信息，请重新解析")
 	}
-	return json.Marshal(taskSource{PwdID: s.pwdID, Passcode: s.passcode, FID: f.FID, ShareToken: f.ShareToken,
-		PdirFID: f.PdirFID, Size: e.Size, Name: e.Name})
+	return json.Marshal(taskSource{PwdID: s.pwdID, Passcode: s.passcode, FID: e.ID,
+		PdirFID: f.PdirFID, Page: f.Page, Size: e.Size, Name: e.Name})
 }

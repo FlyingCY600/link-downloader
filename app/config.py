@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 from dataclasses import asdict, dataclass, field, fields
 
 from . import secure_store, fsutil
@@ -12,7 +13,16 @@ from . import secure_store, fsutil
 _PRIVATE = ('proxy', 'yt_api_key')
 
 
+# 各次写入虽然用独立临时文件，Windows 上并发替换同一目标仍可能互相拒绝。
+_settings_lock = threading.Lock()
+
+
 def _write_settings(data, locked=()):
+    with _settings_lock:
+        _store_settings(data, locked)
+
+
+def _store_settings(data, locked):
     for key in _PRIVATE:
         value = data.get(key)
         slot = 'encrypted_' + key

@@ -8,13 +8,18 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"sync"
 )
 
 // Source 描述一个可下载的地址，由平台适配器提供。
 type Source struct {
 	RelativeFiles []string // 文件夹任务实际选择的文件，按保存时的相对路径登记
-	URL           string
-	Header        http.Header
+	// AllFiles 是文件夹任务里的全部文件（含没选择的），相对路径和 RelativeFiles 用同一套映射。
+	// 队列只用它核对旧版遗留文件的名字和大小，不据此创建或写入任何文件。BT 种子用。
+	AllFiles []SourceFile
+	URL      string
+	Header   http.Header
 	// Open 不为 nil 时下载不走 HTTP：每条连接调用它，拿到从 offset 开始的数据（end 是这条连接负责的这一段的结尾，
 	// 读到 end 就够了；流可以比 end 多给，多出的部分不会写入）。Telegram 用：文件要通过它的接口一块一块地读。
 	// 用 Open 时 Size 必须已知。
@@ -50,6 +55,12 @@ type Source struct {
 	Persist json.RawMessage
 }
 
+// SourceFile 是文件夹任务里的一个文件：保存时的相对路径和长度。
+type SourceFile struct {
+	Relative string
+	Size     int64
+}
+
 // FetchProgress 是平台自己下载（Source.Fetch）时汇报的进度。
 type FetchProgress struct {
 	Done     int64 // 已经下好（校验过）的字节
@@ -59,6 +70,49 @@ type FetchProgress struct {
 }
 
 type phaseKey struct{}
+
+type fetchGuardKey struct{}
+
+// OutputGuard 保留各文件验完时的快照，避免其他文件还在下载时把外部修改登记为自己的。
+type OutputGuard struct {
+	Accept func(string, *os.File) bool
+	sealed sync.Map // 相对路径 -> [大小, 修改时间]，nil 表示落盘失败
+}
+
+func (g *OutputGuard) Reserve(rel string, size, modified int64) {
+	g.sealed.Store(rel, [2]int64{size, modified})
+}
+
+// 未写入的项（含空文件）始终保留预留快照，移除时不能认领外来内容。
+func (g *OutputGuard) BeginWrite(rel string) {
+	g.sealed.Delete(rel)
+}
+
+func (g *OutputGuard) Seal(rel string, st os.FileInfo) {
+	if st == nil || !g.Unchanged(rel, st.Size(), st.ModTime().UnixNano()) {
+		g.sealed.Store(rel, nil)
+		return
+	}
+	g.Reserve(rel, st.Size(), st.ModTime().UnixNano())
+}
+
+func (g *OutputGuard) Unchanged(rel string, size, modified int64) bool {
+	v, ok := g.sealed.Load(rel)
+	if !ok {
+		return true // 尚未完成的临时文件仍需登记，以便下次续传。
+	}
+	return v == [2]int64{size, modified}
+}
+
+// WithFetchGuard 让自管下载器在打开写入句柄时核对队列登记过的文件身份。
+func WithFetchGuard(ctx context.Context, guard *OutputGuard) context.Context {
+	return context.WithValue(ctx, fetchGuardKey{}, guard)
+}
+
+func FetchGuard(ctx context.Context) *OutputGuard {
+	guard, _ := ctx.Value(fetchGuardKey{}).(*OutputGuard)
+	return guard
+}
 
 // WithPhaseReporter 返回一个带“阶段汇报”回调的 context，平台适配器可以用 ReportPhase 告诉界面当前在做什么。
 func WithPhaseReporter(ctx context.Context, fn func(string)) context.Context {

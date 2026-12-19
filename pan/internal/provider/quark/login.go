@@ -226,8 +226,8 @@ func (l *Loginer) Check(ctx context.Context, acc account.Account) (account.Accou
 			Nickname string `json:"nickname"`
 		} `json:"data"`
 	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r)
-	named := r.Success && r.Data.Nickname != ""
+	named := resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r) == nil &&
+		r.Success && strings.TrimSpace(r.Data.Nickname) != ""
 	merged, m, err := freshCookies(ctx, l.client, acc.Cookies)
 	if !named && err != nil {
 		// 没给昵称不等于没登录：系统繁忙、要验证的时候也是这样，而没登录时它回的是「成功」加空的 data。会员接口会明确说要不要登录

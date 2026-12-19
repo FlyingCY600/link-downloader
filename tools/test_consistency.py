@@ -135,7 +135,8 @@ CALLBACKS = [
     ('android_bridge', '', '_js_engine', 'JsEngine', 'set_js_engine'),
     ('android_bridge', 'set_page_fetcher', 'f', 'PageFetcher', 'set_page_fetcher'),
     ('android_bridge', 'parse', 'note', 'ParseNote', 'parse'),
-    ('android_bridge', '_SafeCallback', 'self._cb', 'DownloadCallback', 'download clip_prepare'),
+    ('android_bridge', '_SafeCallback', 'self._cb', 'DownloadCallback', 'download clip_prepare cover danmaku_prepare'),
+    ('android_bridge', 'video_resume', 'callback', 'DownloadCallback', 'video_resume'),
     ('android_bridge', 'app_download', 'callback', 'DownloadCallback', 'app_download'),
     ('android_bridge', 'core_update', 'callback', 'ProgressCallback', 'core_update'),
     ('android_bridge', 'comments_fetch', 'callback', 'CommentCallback', 'comments_fetch'),
@@ -310,7 +311,8 @@ def engine_side(go):
     return methods, set(events)
 
 
-OPTIONAL = {('refreshAccount', 'force')}            # 可以不给的参数
+OPTIONAL = {('refreshAccount', 'force'), ('pauseMany', 'provider'), ('pauseMany', 'loginId'),
+            ('resumeMany', 'provider'), ('resumeMany', 'loginId')}
 
 
 def python_requests(files):
@@ -890,6 +892,27 @@ class VersionTest(unittest.TestCase):
         self.assertIn('ndkVersion = ', self.gradle)
         self.assertIn('ndk/$ndkVersion', self.gradle)
 
+    def test_android_engine_storage(self):
+        """保留安卓 DNS 所需的 cgo，同时排除未确认许可的旧 SQLite 适配层。"""
+        import release_check
+        tags = one(r'val goTags = "([^"]+)"', self.gradle, '安卓引擎构建标签')
+        self.assertIn('commandLine("go", "build", "-tags", goTags,', self.gradle)
+        self.assertIn('inputs.property("goTags", goTags)', self.gradle)
+        self.assertIn('environment("CGO_ENABLED", "1")', self.gradle)
+        self.assertIn('nosqlite', tags.split(','))
+        checks = release_check.checks()
+        for label in ('Go vet', 'Go vet（安卓）', 'Go 测试'):
+            cmd, _, _ = checks[label]
+            self.assertEqual(cmd[cmd.index('-tags') + 1], tags, label)
+        self.assertIn(f"'-tags', '{tags}'", read(ROOT, 'tools', 'build_release.py'))
+        for script in ('启动.bat', '编译网盘引擎.bat'):
+            self.assertIn(f'go build -tags {tags} ', read(ROOT, script), script)
+        manifest = json.loads(read(ROOT, 'notices', 'manifest.json'))
+        for platform in ('android', 'windows'):
+            modules = manifest[platform]['go']
+            self.assertFalse(any(name.startswith('github.com/go-llsqlite/') for name in modules), platform)
+            self.assertTrue(any(name.startswith('go.etcd.io/bbolt@') for name in modules), platform)
+
     def test_constraints(self):
         def pins(lines):
             data = {}
@@ -930,6 +953,24 @@ class VersionTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     notices.compare('test', ['a', 'b'], changed)
 
+    def test_windows_native_inventory(self):
+        import hashlib
+        import io
+        import notices
+        from zipfile import ZipFile
+        lock = {'_internal/x.dll': hashlib.sha256(b'v1').hexdigest()}
+        for name, data in (('链接解析下载器/_internal/x.dll', b'v1'),
+                           ('链接解析下载器/_internal/x.dll', b'v2'),
+                           ('_internal/x.dll', b'v1')):
+            with self.subTest(name=name, data=data), ZipFile(io.BytesIO(), 'w') as archive:
+                archive.writestr(name, data)
+                archive.writestr('链接解析下载器/LinkDownloader.exe', b'new')
+                if name.startswith('链接') and data == b'v1':
+                    notices.check_native(archive, 'windows', lock)
+                else:
+                    with self.assertRaises(ValueError):
+                        notices.check_native(archive, 'windows', lock)
+
     def test_android_runtime_contents(self):
         import io
         from pathlib import Path
@@ -940,9 +981,16 @@ class VersionTest(unittest.TestCase):
         root = Path(ROOT) / 'notices'
         manifest = notices.check_texts(root)
         lock = manifest['android']
+        import hashlib
+        runtime = 'lib/arm64-v8a/libpython3.13.so'
+        library = 'assets/chaquopy/requirements-common.imy!/charset_normalizer/cd.so'
+        lock['nativeSha256'] = {
+            runtime: hashlib.sha256(b'\0' + lock['pythonVersion'].encode() + b'\0').hexdigest(),
+            library: hashlib.sha256(b'v1').hexdigest(),
+        }
         with tempfile.TemporaryDirectory() as d, patch.object(notices, 'check_engine'):
             path = Path(d) / 'sample.apk'
-            for change in ('', 'version', 'native', 'extra'):
+            for change in ('', 'version', 'native', 'extra', 'tamper', 'missing', 'added'):
                 with self.subTest(change=change):
                     with ZipFile(path, 'w') as apk:
                         for label in ('common', 'android'):
@@ -955,11 +1003,16 @@ class VersionTest(unittest.TestCase):
                             buf = io.BytesIO()
                             with ZipFile(buf, 'w') as packages:
                                 if part == 'common':
+                                    if change != 'missing':
+                                        packages.writestr('charset_normalizer/cd.so',
+                                                          b'v2' if change == 'tamper' else b'v1')
                                     for item in lock['python']:
                                         packages.writestr(item.replace('==', '-') + '.dist-info/METADATA', b'')
                                 elif change == 'native':
                                     packages.writestr('new_library.so', b'')
                             apk.writestr(f'assets/chaquopy/requirements-{part}.imy', buf.getvalue())
+                        if change == 'added':
+                            apk.writestr('lib/arm64-v8a/libunknown.so', b'v1')
                         if change == 'extra':
                             apk.writestr('assets/chaquopy/requirements-other.imy', b'')
                     if change:
@@ -983,7 +1036,7 @@ class VersionTest(unittest.TestCase):
             top = app_update.parse_notes(read(path), platform)[0]
             self.assertEqual('', top['title'], '「## 更新内容」下面先写署名和镜像地址，再分「### 新功能」这些组')
             self.assertEqual(2, len(top['items']), top['items'])
-            self.assertRegex(top['items'][0], r'^本次更新(?:主要)?由.+完成$')
+            self.assertRegex(top['items'][0], r'^本次更新(?:主要)?由.+完成(?:，.+收尾)?$')
             self.assertTrue(top['items'][1].endswith(f'：{app_update.MIRROR}LinkDownloader-{self.version}-{tail}'), top['items'][1])
 
 

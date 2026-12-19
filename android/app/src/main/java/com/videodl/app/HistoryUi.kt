@@ -317,7 +317,8 @@ internal fun RenameDialog(h: HistoryRecord, vm: MainViewModel) {
     AlertDialog(onDismissRequest = { vm.renaming = null }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
         title = { Text("重命名", color = P.text, fontSize = 18.sp) },
         text = {
-            Column {
+            FitAboveKeyboard()
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("只改 App 里显示的名字，不会改动手机里的视频文件。留空 = 恢复成视频原标题。", fontSize = 13.sp, color = P.text3,
                     lineHeight = 19.sp)
                 Spacer(Modifier.height(12.dp))
@@ -374,7 +375,8 @@ internal fun ParseRenameDialog(r: ParseRecord, vm: MainViewModel) {
     AlertDialog(onDismissRequest = { vm.renamingParse = null }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
         title = { Text("重命名", color = P.text, fontSize = 18.sp) },
         text = {
-            Column {
+            FitAboveKeyboard()
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("只改 App 里显示的名字。留空 = 恢复成原来的标题。", fontSize = 13.sp, color = P.text3, lineHeight = 19.sp)
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(name, { name = it }, singleLine = true, shape = RoundedCornerShape(12.dp),
@@ -453,6 +455,7 @@ internal fun SectionDialog(edit: SectionEdit, vm: MainViewModel) {
             }
         },
         text = {
+            FitAboveKeyboard()
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(name, { name = it.take(20) }, singleLine = true, shape = RoundedCornerShape(12.dp),
                     placeholder = { Text("例如：收藏、学习、音乐、动漫") })

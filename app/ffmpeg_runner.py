@@ -1,5 +1,7 @@
 """电脑版 ffmpeg 的执行、进度和取消。下载器仍由 yt-dlp 创建进程，直播收尾由 ffdl 决定。"""
 import os
+import queue
+from collections import deque
 import subprocess
 import tempfile
 import threading
@@ -40,26 +42,49 @@ def progress_fields(pipe):
 
 
 def read_render(proc, duration, on_progress, should_stop):
-    errors = []
-    reader, = start_readers((errors.extend, proc.stderr))
+    errors = deque(maxlen=5)
+    progress = queue.SimpleQueue()
+
+    def read_progress(pipe):
+        try:
+            for key, value in progress_fields(pipe):
+                if key == 'out_time_us':
+                    progress.put(value)
+        except (OSError, ValueError) as exc:
+            progress.put(exc)
+        finally:
+            progress.put(None)
+
+    readers = start_readers((errors.extend, proc.stderr), (read_progress, proc.stdout))
     try:
-        for key, value in progress_fields(proc.stdout):
+        # 编码器可能一直不输出进度，或先关闭 stdout 再卡在收尾。两种等待都要能取消。
+        while True:
             _check_stop(proc, should_stop)
-            if key == 'out_time_us' and duration and on_progress:
+            try:
+                value = progress.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if value is None:
+                break
+            if isinstance(value, Exception):
+                raise value
+            if duration and on_progress:
                 try:
                     on_progress(min(1.0, int(value) / 1e6 / duration))
                 except ValueError:
                     pass
-        proc.wait()
+        if proc.returncode is None:
+            wait_with_poll(proc.wait, 0.2, lambda: _check_stop(proc, should_stop))
     finally:
         if proc.returncode is None:
             proc.kill()
             proc.wait()
-        reader.join()
+        for reader in readers:
+            reader.join()
         for pipe in (proc.stdout, proc.stderr):
             if hasattr(pipe, 'close'):
                 pipe.close()
-    return ''.join(errors[-5:]).strip()
+    return ''.join(errors).strip()
 
 
 def run_ffmpeg(cmd, cwd=None, should_stop=None, *, render_path=None, duration=None, on_progress=None, flags=0):

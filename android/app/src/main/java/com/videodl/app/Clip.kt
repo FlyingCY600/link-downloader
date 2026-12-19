@@ -18,7 +18,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 只下载视频里的一段（2-2）。手机上没有 ffmpeg，用系统的 MediaExtractor + MediaMuxer 剪，不重新编码：
+ * 只下载视频里的一段（2-2）。手机上随包的 FFmpeg 只用来整段换封装，剪一段用系统的 MediaExtractor + MediaMuxer，不重新编码：
  * 画质不变、很快，但开头只能从关键帧开始，所以可能比选的时间早几秒。
  *
  * 不用把整个视频下完再剪：系统按时间找到那一段在文件里的位置，要哪一块才下哪一块（[RemoteFile]）；

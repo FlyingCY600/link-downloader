@@ -338,8 +338,10 @@ private fun Composer(vm: MainViewModel, focus: FocusRequester) {
                     }
                 }
                 Spacer(Modifier.width(8.dp))
-                val summary = listOfNotNull(if (vm.wantSubs) "字幕" else null, if (vm.wantCover) "封面" else null,
-                    if (vm.wantDanmaku) "弹幕版" else null).joinToString(" · ").ifEmpty { "仅视频" }
+                // 仅音频时不生成弹幕版（弹幕是画在画面上的），胶囊上也不写
+                val summary = listOfNotNull(if (vm.wantAudioOnly) "仅音频" else null, if (vm.wantSubs) "字幕" else null,
+                    if (vm.wantCover) "封面" else null, if (vm.wantDanmaku && !vm.wantAudioOnly) "弹幕版" else null)
+                    .joinToString(" · ").ifEmpty { "仅视频" }
                 Row(Modifier.clip(CircleShape).background(P.chip).clickable { sheet = true }
                     .padding(start = 14.dp, end = 10.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(summary, fontSize = 14.sp, color = P.text2, maxLines = 1)

@@ -19,7 +19,7 @@ import time
 from urllib.parse import urljoin, urlparse
 
 from .login_check import main_domain
-from .sniffer import AD, SMALL, Resource, _PREVIEW, _addr, _ext, parse_m3u8, parse_mpd
+from .sniffer import AD, SMALL, Resource, _PREVIEW, _addr, _ext, parse_m3u8, parse_mpd, whole_page
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
       'Chrome/131.0.0.0 Safari/537.36')
@@ -371,13 +371,13 @@ def sniff_static(url, cookies=None, log=None, timeout=20, stopped=None):
             except Exception as fallback:  # noqa: BLE001
                 logging.getLogger(__name__).info('探测资源失败：%s', type(fallback).__name__)
                 continue
-    out = _resources(session, found, page, title, stopped=stopped)
+    out = _resources(session, found, page, title, stopped=stopped, opened=url)
     if log:
         log('info', f'网页嗅探（读网页源码）：找到 {len(out)} 个媒体地址')
     return title, out
 
 
-def _resources(session, found, page, title, ua=UA, referer=None, stopped=None):
+def _resources(session, found, page, title, ua=UA, referer=None, stopped=None, opened=None):
     """[(地址, 种类, 标签, 字段名)] → [Resource]：去掉广告，读一下播放列表 / 文件大小。referer：{地址: 网页请求它时的 Referer}"""
     out, seen = [], set()
     deadline = time.monotonic() + 15
@@ -390,7 +390,7 @@ def _resources(session, found, page, title, ua=UA, referer=None, stopped=None):
             continue
         seen.add(key)
         ref = (referer or {}).get(u) or page
-        res = Resource(f'{kind}:{key}', kind, u, label, page_url=page, page_title=title,
+        res = Resource(f'{kind}:{key}', kind, u, label, page_url=whole_page(page, opened), page_title=title,
                        headers={'Referer': ref, 'Origin': f'{urlparse(ref).scheme}://{urlparse(ref).netloc}', 'User-Agent': ua},
                        codec=_codec_of_hint(hint))
         if _probe(session, res, deadline=deadline, stopped=stopped):
@@ -406,7 +406,8 @@ def from_browser(data, url, log=None, stopped=None):
     hits = [h for h in data.get('hits') or [] if h.get('url')]
     found = [(h['url'], *(_MEDIA_EXT.get(_ext(h['url'])) or ('file', '视频')), '') for h in hits]
     found += find_in_html(data.get('html') or '', page)
-    out = _resources(_session()[0], found, page, title, data.get('ua') or UA, {h['url']: h.get('referer') for h in hits}, stopped)
+    out = _resources(_session()[0], found, page, title, data.get('ua') or UA, {h['url']: h.get('referer') for h in hits}, stopped,
+                     opened=url)
     drm = bool(data.get('drm'))
     for r in out:
         r.protected = r.protected or drm and r.kind != 'file'

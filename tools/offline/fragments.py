@@ -8,9 +8,84 @@ import time
 import unittest
 from unittest import mock
 from testkit import needs, BRIDGE
-from app import core, fragfix
+from app import core, fastdl, fragfix
 from .support import _Server, core_settings, slow_suite
 from . import _TMP
+
+
+@needs('yt_dlp')
+class SessionCancellationTest(unittest.TestCase):
+    def test_manifest_retry_limits(self):
+        from app.core import session
+        from yt_dlp.networking import Request
+        from yt_dlp.networking.exceptions import CertificateVerifyError, ProxyError, TransportError
+        url = 'http://127.0.0.1/playlist?test=1'
+        for request, error, attempts in (
+                (Request(url), TransportError, 3),
+                (Request(url), CertificateVerifyError, 1),
+                (Request(url), ProxyError, 1),
+                (Request(url, headers={'Range': 'bytes=0-9'}), TransportError, 1),
+                (Request(url, data=b'test'), TransportError, 1),
+                (Request(url + '0'), TransportError, 1)):
+            with self.subTest(request=request, error=error):
+                send = mock.Mock(side_effect=error('test'))
+                ydl = mock.Mock(urlopen=send, params=dict(vd_manifests={url}, vd_cancel=lambda: False,
+                                                         vd_manifest_retry=lambda *_: True))
+                session._patch_urlopen(ydl)
+                with self.assertRaises(error):
+                    ydl.urlopen(request)
+                self.assertEqual(send.call_count, attempts)
+
+    def test_retired_parser_does_not_rewrite_cookie_file(self):
+        from pathlib import Path
+        path = Path(tempfile.mkdtemp(dir=_TMP)) / 'test.txt'
+        path.write_text('# Netscape HTTP Cookie File\n', encoding='utf8')
+        stopped = threading.Event()
+        opts = core.base_options(core_settings(), core._Logger())
+        opts.update(cookiefile=str(path), vd_reparse_stop=stopped.is_set)
+        with core.new_ydl(opts) as ydl:
+            self.assertEqual(len(ydl.cookiejar), 0)
+            stopped.set()
+            path.write_bytes(b'new session')
+        self.assertEqual(path.read_bytes(), b'new session')
+
+    def test_stop_attachment_read_and_further_requests(self):
+        reached, release, stopped = (threading.Event() for _ in range(3))
+
+        def serve(h, n):
+            h.send_response(200)
+            h.send_header('Content-Length', '5')
+            h.end_headers()
+            h.wfile.write(b'part')
+            reached.set()
+            release.wait(8)
+            h.wfile.write(b'!')
+        srv = _Server(serve)
+        self.addCleanup(srv.close)
+        url = f'http://127.0.0.1:{srv.port}/extra'
+        opts = core.base_options(core_settings(), core._Logger())
+        opts.update(vd_cancel_http=stopped.is_set, vd_cancel=lambda: False)
+        outcome = []
+        with core.new_ydl(opts) as ydl:
+            def read():
+                try:
+                    with ydl.urlopen(url) as r:
+                        outcome.append(r.read())
+                except fastdl.Cancelled:
+                    outcome.append('stopped')
+            worker = threading.Thread(target=read)
+            worker.start()
+            try:
+                self.assertTrue(reached.wait(5))
+                stopped.set()
+                worker.join(2)
+                self.assertEqual(outcome, ['stopped'])
+                with self.assertRaises(fastdl.Cancelled):
+                    ydl.urlopen(url)
+                self.assertEqual(srv.count, 1)
+            finally:
+                release.set()
+                worker.join(8)
 
 
 @needs('yt_dlp')
@@ -28,6 +103,7 @@ class FragFixTest(unittest.TestCase):
         self.token = [1, 10 ** 9]   # 地址里的令牌、还能用几次
         self.upto = self.SEGS       # 这个地址只给到第几片，再往后就过期了
         self.hits = {}
+        self.manifest = None
         self.srv = _Server(self.serve)
         self.addCleanup(self.srv.close)
         self.url = f'http://127.0.0.1:{self.srv.port}/index.m3u8'
@@ -38,6 +114,8 @@ class FragFixTest(unittest.TestCase):
     def serve(self, h, _n):
         path, _, q = h.path.partition('?')
         if path.endswith('.m3u8'):
+            if self.manifest and self.manifest(h, _n):
+                return
             body = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n' + ''.join(
                 f'#EXTINF:2,\n{i}.ts?{self.token[0]}\n' for i in range(1, self.SEGS + 1)) + '#EXT-X-ENDLIST\n'
             data, status = body.encode(), 200
@@ -86,6 +164,143 @@ class FragFixTest(unittest.TestCase):
 
     def expect(self, missing=()):
         return b''.join(p for i, p in enumerate(self.parts, 1) if i not in missing)
+
+    def test_manifest_timeout_then_partial_read(self):
+        from app.core import session
+        release = threading.Event()
+
+        def manifest(h, n):
+            if n == 1:
+                release.wait(8)   # 连上了，收不到响应头
+            elif n == 2:
+                h.send_response(200)
+                h.send_header('Content-Length', '500')
+                h.end_headers()
+                h.wfile.write(b'#EXTM3U\n')   # 刚读到开头就断开
+            return n <= 2
+        self.manifest = manifest
+        task = self.task()
+        try:
+            with mock.patch.object(session, '_FRAG_TIMEOUTS', (0.5, 2, 4)):
+                self.run_task(task)
+        finally:
+            release.set()
+        self.assertEqual((task.status, task.note), (core.DONE, ''), task.error)
+        self.assertEqual(self.srv.count, 3 + self.SEGS)
+        self.assertEqual(self.content(), self.expect())
+
+    def test_manifest_gives_up(self):
+        self.manifest = lambda h, n: True   # 每次都是无响应断开
+        task = self.task()
+        self.run_task(task)
+        self.assertEqual(task.status, core.FAILED)
+        self.assertEqual(self.srv.count, 3)
+        self.assertFalse(any(files for _, _, files in os.walk(self.dir)))
+        task.files.cleanup()   # 失败后可重试，只剩本任务创建的空目录
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_cancel_stalled_manifest_read(self):
+        reached, release = threading.Event(), threading.Event()
+
+        def manifest(h, n):
+            h.send_response(200)
+            h.send_header('Content-Length', '10')
+            h.end_headers()
+            h.wfile.write(b'#EXTM3U')
+            reached.set()
+            release.wait(8)
+            return True
+        self.manifest = manifest
+        task = self.task()
+        worker = threading.Thread(target=self.run_task, args=(task,))
+        worker.start()
+        try:
+            self.assertTrue(reached.wait(5))
+            task._stop = 'cancel'
+            worker.join(2)
+            self.assertEqual(task.status, core.CANCELED)
+        finally:
+            release.set()
+            worker.join(8)
+        self.assertEqual(self.srv.count, 1)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_manifest_retry_wait_can_pause(self):
+        self.manifest = lambda h, n: True
+        waiting = threading.Event()
+
+        def wait(_n):
+            waiting.set()
+            return 6
+        task = self.task()
+        with mock.patch.object(core, '_retry_sleep', wait):
+            worker = threading.Thread(target=self.run_task, args=(task,))
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(3))
+                task._stop = 'pause'
+                worker.join(2)
+                self.assertEqual(task.status, core.PAUSED)
+            finally:
+                task._stop = 'pause'
+                worker.join(8)
+        self.assertEqual(self.srv.count, 1)
+
+    def test_cancel_expired_reparse_releases_queue_and_ignores_late_result(self):
+        reached, release, ended, next_done = (threading.Event() for _ in range(4))
+        task, other = self.task(), self.task()
+        original = task.video.info
+        settings = core_settings()
+        settings.max_concurrent = 1
+        results = []
+
+        def manifest(h, n):
+            if n == 1:
+                h.send_error(403)   # 过期直接换地址，不要对同一地址反复试
+                return True
+
+        def blocked(opts, url, log, again):
+            try:
+                reached.set()
+                release.wait(10)   # 解析器稍后才响应，已取消的尝试不能再发请求或改进度
+                results.append(again('迟到的重试'))
+                with core.new_ydl(opts) as ydl:
+                    try:
+                        ydl.urlopen(url)
+                    except fastdl.Cancelled:
+                        results.append('blocked')
+                return dict(original, id='late')
+            finally:
+                ended.set()
+
+        def update(t):
+            if t is other and t.status == core.DONE:
+                next_done.set()
+        self.manifest = manifest
+        mgr = core.DownloadManager(lambda: settings, update, lambda *a: None)
+        build = mgr._build_opts
+        mgr._build_opts = lambda t, lg: dict(build(t, lg), fixup='never')
+        with mock.patch.object(core, 'extract', blocked):
+            try:
+                mgr.add(task)
+                self.assertTrue(reached.wait(5), task.error)
+                self.assertEqual(self.srv.count, 1)
+                mgr.add(other)
+                self.assertEqual(other.status, core.QUEUED)
+                mgr.cancel(task)
+                self.assertTrue(task._settled.wait(2))
+                self.assertEqual(task.status, core.CANCELED)
+                self.assertTrue(next_done.wait(5), other.error)
+                task._stop = None    # 继续时会清掉停止请求，旧解析也不能因此复活
+            finally:
+                release.set()
+                ended.wait(4)
+                task._settled.wait(5)
+        self.assertEqual(results, [False, 'blocked'])
+        self.assertIs(task.video.info, original)
+        self.assertNotEqual(task.retry, '迟到的重试')
+        self.assertEqual(self.srv.count, 2 + self.SEGS)
+        self.assertEqual(self.content(), self.expect())
 
     def test_last_fragment_not_skipped(self):
         self.bad = {self.SEGS: 404}

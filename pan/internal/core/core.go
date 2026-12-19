@@ -86,6 +86,8 @@ type Core struct {
 	Queue        *queue.Manager
 	accounts     *account.Store
 	loginers     map[string]account.Loginer
+	loginMu      sync.Mutex // 换号、退出和重登后交接任务不能交叉
+	loginIDs     map[string]string
 	providers    map[string]share.Provider
 	stagers      map[string]stager
 	// Telegram 是 Telegram 频道 / 群组的解析和登录（下载走同一个队列）。
@@ -115,9 +117,11 @@ type openShare struct {
 	sess     share.Session
 	lastUsed time.Time
 
-	stageMu sync.Mutex // 一次只查一个；保护下面两个
-	stage   share.Stage
-	stageAt time.Time
+	stageMu    sync.Mutex // 一次只查一个；保护下面的空间缓存
+	stage      share.Stage
+	stageAt    time.Time
+	stageOwner string
+	stageAsked time.Time
 }
 
 // stager 由要先转存的平台的下载地址解析器实现：正在下载的临时文件占了多少空间。
@@ -157,6 +161,7 @@ func New(opts Options) (*Core, error) {
 		Queue:       q,
 		accounts:    accounts,
 		loginers:    map[string]account.Loginer{},
+		loginIDs:    map[string]string{},
 		providers:   map[string]share.Provider{},
 		sessions:    map[string]*openShare{},
 		stop:        make(chan struct{}),
@@ -262,8 +267,9 @@ func (c *Core) Detect(text string) share.DetectResult { return share.Detect(text
 
 // AddResult 是添加任务的结果。
 type AddResult struct {
-	Added  []queue.TaskView `json:"added"`
-	Errors []string         `json:"errors"`
+	Added     []queue.TaskView `json:"added"`
+	Errors    []string         `json:"errors"`
+	Duplicate string           `json:"duplicate,omitempty"` // 同一批已接单，明确再下一份时回传这个批次号
 }
 
 // AddDirect 添加普通直链。
@@ -392,6 +398,10 @@ func (c *Core) ListShareTree(ctx context.Context, sid string, dirIDs []string) (
 // AddShareTasks 把选中的文件和文件夹（会展开成里面的所有文件）加入下载队列，
 // 并在 saveDir 下按分享里的目录结构保存。
 func (c *Core) AddShareTasks(ctx context.Context, sid string, entries []share.Entry, saveDir string) (AddResult, error) {
+	return c.SubmitShareTasks(ctx, sid, entries, saveDir, "")
+}
+
+func (c *Core) SubmitShareTasks(ctx context.Context, sid string, entries []share.Entry, saveDir, repeat string) (AddResult, error) {
 	ctx = c.captchaContext(ctx)
 	res := AddResult{Added: []queue.TaskView{}, Errors: []string{}}
 	s, err := c.session(sid)
@@ -414,47 +424,44 @@ func (c *Core) AddShareTasks(ctx context.Context, sid string, entries []share.En
 		if err != nil {
 			return res, err
 		}
-		v, err := c.Queue.Add(queue.AddRequest{Provider: s.link.Provider, Source: src, Name: name, NameFixed: true,
-			SaveDir: saveDir, Size: size, Files: len(files)})
-		if err != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("%s：%v", name, err))
-		} else {
-			res.Added = append(res.Added, v)
-		}
-		return res, nil
+		key := submissionKey(s.link.Provider, "", string(src), saveDir, nil)
+		err = c.submit(ctx, &res, key, repeat, func() []queue.AddRequest {
+			return []queue.AddRequest{{Provider: s.link.Provider, Source: src, Name: name, NameFixed: true,
+				SaveDir: saveDir, Size: size, Files: len(files)}}
+		})
+		return res, err
 	}
 
-	reqs := make([]queue.AddRequest, 0, len(files))
-	names := make([]string, 0, len(files))
-	for _, f := range files {
-		src, err := s.sess.TaskSource(f)
-		if err != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("%s：%v", f.Name, err))
-			continue
+	key := submissionKey(s.link.Provider, c.shareOwner(s.link.Provider), s.link.ID, saveDir, files)
+	err = c.submit(ctx, &res, key, repeat, func() []queue.AddRequest {
+		reqs := make([]queue.AddRequest, 0, len(files))
+		for _, f := range files {
+			src, err := s.sess.TaskSource(f)
+			if err != nil {
+				res.Errors = append(res.Errors, fmt.Sprintf("%s：%v", f.Name, err))
+				continue
+			}
+			reqs = append(reqs, queue.AddRequest{
+				Provider:  s.link.Provider,
+				Source:    src,
+				Name:      f.Name,
+				NameFixed: true,
+				SaveDir:   localDir(saveDir, f.Path),
+				Root:      saveDir,
+				Size:      f.Size,
+			})
 		}
-		reqs = append(reqs, queue.AddRequest{
-			Provider:  s.link.Provider,
-			Source:    src,
-			Name:      f.Name,
-			NameFixed: true,
-			SaveDir:   localDir(saveDir, f.Path),
-			Root:      saveDir,
-			Size:      f.Size,
-		})
-		names = append(names, f.Name)
-	}
-	added, errs := c.Queue.AddBatch(reqs)
-	res.Added = append(res.Added, added...)
-	for i, err := range errs {
-		if err != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("%s：%v", names[i], err))
-		}
-	}
-	return res, nil
+		return reqs
+	})
+	return res, err
 }
 
 // AddTelegramTasks 把 Telegram 频道里选中的文件（扫描结果里的 ID）加入下载队列，保存到 saveDir。
 func (c *Core) AddTelegramTasks(sid string, ids []string, saveDir string) (AddResult, error) {
+	return c.SubmitTelegramTasks(context.Background(), sid, ids, saveDir, "")
+}
+
+func (c *Core) SubmitTelegramTasks(ctx context.Context, sid string, ids []string, saveDir, repeat string) (AddResult, error) {
 	res := AddResult{Added: []queue.TaskView{}, Errors: []string{}}
 	if strings.TrimSpace(saveDir) == "" {
 		saveDir = c.Queue.Settings().DownloadDir
@@ -467,14 +474,16 @@ func (c *Core) AddTelegramTasks(sid string, ids []string, saveDir string) (AddRe
 		return res, err
 	}
 	res.Errors = append(res.Errors, errs...)
-	added, addErrs := c.Queue.AddBatch(reqs)
-	res.Added = append(res.Added, added...)
-	for i, err := range addErrs {
-		if err != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("%s：%v", reqs[i].Name, err))
-		}
+	var uid int64
+	if u := c.Telegram.Status().User; u != nil {
+		uid = u.ID
 	}
-	return res, nil
+	key, err := telegramKey(uid, saveDir, reqs)
+	if err != nil {
+		return res, err
+	}
+	err = c.submit(ctx, &res, key, repeat, func() []queue.AddRequest { return reqs })
+	return res, err
 }
 
 // localDir 按文件在分享里的相对路径算出本地保存目录（每一级目录名都清理非法字符，防止跳出 saveDir）。
@@ -517,25 +526,54 @@ func (c *Core) ShareStageNote(ctx context.Context, sid string, sizes []int64, fo
 		return StageNote{}, err
 	}
 	st, ok := s.sess.(share.Stager)
-	if !ok || s.sess.DownloadNote() != "" { // 还没登录：先提醒登录
+	if !ok {
 		return StageNote{}, nil
 	}
 	s.stageMu.Lock()
 	defer s.stageMu.Unlock()
+	if err := ctx.Err(); err != nil { // 等上一轮查空间时已经取消。
+		return StageNote{}, err
+	}
+	provider := s.link.Provider
+	if note := s.sess.DownloadNote(); note != "" {
+		// 打开分享后才确认过期：原卡片还没显示重新登录入口。
+		return StageNote{Text: note, Warn: true, Login: true}, nil
+	}
+	owner, asked := c.shareOwner(provider), c.askedAt(provider)
 	var busy int64
-	if r := c.stagers[s.link.Provider]; r != nil {
+	if r := c.stagers[provider]; r != nil {
 		busy = r.StagedBytes()
 	}
-	if time.Since(s.stageAt) > stageTTL || busy != s.stage.Busy || s.stage.Login != "" { // 有临时文件转存好了、下完删掉了：剩余空间也变了；上次问时还没登录
+	if time.Since(s.stageAt) > stageTTL || busy != s.stage.Busy || s.stage.Login != "" || s.stageOwner != owner || s.stageAsked != asked {
 		stage, err := st.Stage(ctx)
 		if ctx.Err() != nil {
 			return StageNote{}, ctx.Err()
 		}
+		if errors.Is(err, account.ErrExpired) && owner == c.shareOwner(provider) && asked == c.askedAt(provider) {
+			// 容量接口可能拿的是旧登录。沿用下载失败时的二次确认，不凭网络错误或文字判断。
+			c.loginRefused(provider)
+			asked = c.askedAt(provider)
+		}
+		if ctx.Err() != nil {
+			return StageNote{}, ctx.Err()
+		}
+		if owner != c.shareOwner(provider) {
+			return StageNote{}, nil // 查询途中换了账号，不显示旧账号的空间。
+		}
+		if c.accounts.Expired(provider) && stage.Login == "" {
+			s.stageAt = time.Time{}
+			if note := s.sess.DownloadNote(); note != "" {
+				return StageNote{Text: note, Warn: true, Login: true}, nil
+			}
+			// PikPak 即使过期也能下载一部分文件，仍由它按所选文件决定是否提示。
+			stage, err = st.Stage(ctx)
+		}
 		if err != nil { // 查不到剩余空间：照样说明要转存，只是不说剩多少
-			log.Printf("查询网盘剩余空间失败（%s）：%v", s.link.Provider, err)
+			log.Printf("查询网盘剩余空间失败（%s）：%v", provider, err)
 		}
 		stage.Busy = busy
 		s.stage, s.stageAt = stage, time.Now()
+		s.stageOwner, s.stageAsked = owner, asked
 	}
 	var n StageNote
 	n.Text, n.Warn = s.stage.Note(sizes, folders)

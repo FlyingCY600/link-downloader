@@ -10,6 +10,24 @@ import (
 	"time"
 )
 
+func TestKeptCopyDoesNotPromiseSpace(t *testing.T) {
+	s := Space{Keeps: true}
+	left := int64(10)
+	save := func(ctx context.Context) (string, error) {
+		left -= 8
+		return "", nil
+	}
+	run := func() error {
+		return s.Save(context.Background(), 8, func(context.Context) (int64, error) { return left, nil }, save, func() { t.Fatal("不该等自动释放") })
+	}
+	if err := run(); err != nil || s.Busy() != 0 {
+		t.Errorf("已保留的副本不应算作可释放空间: %v %d", err, s.Busy())
+	}
+	if err := run(); !errors.Is(err, ErrFull) || left != 2 {
+		t.Fatalf("余额不足应停下来: %v %d", err, left)
+	}
+}
+
 // drive 是一个假网盘：总共 cap 这么大
 type drive struct {
 	mu        sync.Mutex

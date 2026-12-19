@@ -468,7 +468,7 @@ class FakeEngine:
     def do_stageNote(self, sessionId, sizes, folders):
         return {'text': '会先转存到你的网盘', 'warn': False, 'login': False}
 
-    def do_addShareTasks(self, sessionId, entries, saveDir):
+    def do_addShareTasks(self, sessionId, entries, saveDir, repeatBatch=''):
         return {'added': [self.task(f'第{i + 1}集.mp4', saveDir=saveDir) for i in range(3)], 'errors': []}
 
     def do_closeShare(self, sessionId):
@@ -563,7 +563,7 @@ class FakeEngine:
                   'msgId': i, 'thumb': data_uri(32, 18) if i < 3 else ''} for i in range(1, n + 1)]
         return {'items': items, 'loaded': n, 'total': 40 if kind == 'video' else n, 'done': kind != 'video'}
 
-    def do_tgDownload(self, sessionId, ids, saveDir):
+    def do_tgDownload(self, sessionId, ids, saveDir, repeatBatch=''):
         return {'added': [self.task(f'{i}.mp4', provider='telegram', saveDir=saveDir) for i in ids], 'errors': []}
 
     def do_tgLoginQR(self):
@@ -673,7 +673,26 @@ def look(w, name='', now=False):
 
 def _plain(text):
     """每次不一样的去掉：数字写成 N，路径写成 <路径>，几分钟前都算「刚刚」；太长的只留前面"""
-    text = re.sub(r'\b[A-Za-z]:[\\/]\S*', '<路径>', re.sub(r'<[^>]+>', '', text))
+    text = re.sub(r'<[^>]+>', '', text)
+    # TEMP 可能有空格。只有本次测试的目录前缀可以跨空格，路径后面的操作文字仍须核对。
+    if ' ' in BOX and ':' in text:
+        # 详情页在斜杠、下划线、长单词等位置加断行机会，评论窗口会从中间缩短路径。
+        if '…' in text:
+            def restore(match):
+                prefix = match[1].replace('/', '\\').casefold()
+                root = BOX.replace('/', '\\').casefold()
+                if root.startswith(prefix):
+                    # 省略号后也可能有空格。只补回两端都能对上测试目录的缺口。
+                    tail = match.string[match.end():].replace('/', '\\').casefold()
+                    for start in range(len(prefix) + 1, len(root)):
+                        if tail.startswith(root[start:]):
+                            return BOX[:start]
+                return match.group()
+            text = re.sub(r'\b([A-Za-z]:[\\/][^…\r\n]*?)…', restore, text)
+        box = r'\u200b?'.join(r'[\\/]' if ch in '\\/' else re.escape(ch) for ch in BOX) + r'\u200b?'
+        stop = r'\s，。；：！？、（）'
+        text = re.sub(box + rf'(?:[\\/][^{stop}]*)?(?=$|[{stop}])', '<路径>', text, flags=re.I)
+    text = re.sub(r'\b[A-Za-z]:[\\/]\S*', '<路径>', text)
     text = re.sub(r'\d+ (分钟|小时)前|昨天 \d+:\d+', '刚刚', text)
     text = ' '.join(re.sub(r'\d+', 'N', text).split())
     return text[:60] + '…' * (len(text) > 60)
@@ -1430,6 +1449,8 @@ def reset():
     BILI_QR[0] = 'waiting'
     WIN.settings.close_to_tray = False          # 前面的测试可能留下一个有托盘的窗口：点关闭只会缩进去，窗口就一直看不见了
     WIN.show()
+    # 重置直接切换类别，不走正式界面的刷新入口，也要使上次遍历的后台读取失效。
+    WIN._hist_gen += 1
     WIN.hist_mode, WIN.hist_kind, WIN.hist_section = 'parses', None, None
     WIN.settings.library_view = 'list'
     WIN.expanded_sections.clear()

@@ -64,6 +64,10 @@ internal fun DownloadOptionRows(vm: MainViewModel) {
     SettingsRow(LineIcons.Image, "同时保存封面", "把视频封面原图存到相册", subtitleIsTip = true) {
         Switch(vm.wantCover, { vm.toggleCover(it) })
     }
+    SettingsRow(LineIcons.Music, "仅音频", "解析出来默认选声音，只下载音频。没有单独音轨的会先下视频再取出声音；没有声音的视频、图文不受影响",
+        subtitleIsTip = true) {
+        Switch(vm.wantAudioOnly, { vm.toggleAudioOnly(it) })
+    }
     if (vm.cloud.loggedIn) {
         SettingsRow(LineIcons.CloudUp, "同时上传到谷歌云盘", "下载完成后自动上传。已经下好的视频，长按它选「上传到谷歌云盘」", subtitleIsTip = true) {
             Switch(vm.cloud.uploadOnDownload, { vm.cloud.chooseUploadOnDownload(it) })
@@ -214,12 +218,11 @@ internal fun BackgroundRows(vm: MainViewModel) {
         Choice(listOf("ask" to "先问我", "continue" to "照常下载", "wifi" to "只用 Wi-Fi"), NetGuard.mode) { vm.chooseMeteredMode(it) }
     }
     val sites = vm.cookieSites
-    val expired = sites.filter { it.expired }
-    SettingsRow(LineIcons.Globe, "网站登录信息", when {
-        sites.isEmpty() -> "未登录" + if (LocalShowTips.current) "：网站提示「需要登录」时，在这里登录" else ""
-        expired.isNotEmpty() -> "已登录 ${sites.joinToString("、") { it.name }}（${expired.joinToString("、") { it.name }} 已过期）"
-        else -> "已登录：${sites.joinToString("、") { it.name }}"
-    }, subtitleColor = if (sites.isNotEmpty() && expired.isEmpty()) P.ok else null, divider = false,
+    val verified = sites.isNotEmpty() && sites.all { vm.loginStates[it.site]?.state == "ok" }
+    val summary = if (sites.isEmpty()) {
+        "未登录" + if (LocalShowTips.current) "：网站提示「需要登录」时，在这里登录" else ""
+    } else websiteLoginSummary(sites, vm.loginStates)
+    SettingsRow(LineIcons.Globe, "网站登录信息", summary, subtitleColor = if (verified) P.ok else null, divider = false,
         onClick = { vm.showCookieManager = true }) {
         LIcon(LineIcons.ChevronRight, P.text3, 18.dp)
     }
@@ -392,7 +395,8 @@ internal fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: (
         AlertDialog(onDismissRequest = { editName = false }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
             title = { Text("首页该怎么称呼你？", color = P.text, fontSize = 18.sp) },
             text = {
-                Column {
+                FitAboveKeyboard()
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text("显示在首页的问候语里，比如「晚上好，Moyer」。留空就只打招呼。", fontSize = 13.sp, color = P.text3)
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(name, { name = it.take(20) }, singleLine = true, placeholder = { Text("例如：Moyer") },
@@ -479,6 +483,7 @@ internal fun CookieManagerDialog(vm: MainViewModel) {
         onDismissRequest = { vm.showCookieManager = false }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
         title = { Text("网站登录信息", color = P.text, fontSize = 18.sp) },
         text = {
+            FitAboveKeyboard()
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 if (vm.loginNote.isNotEmpty()) Text(vm.loginNote, fontSize = 13.sp, color = P.accent, lineHeight = 19.sp,
                     modifier = Modifier.padding(bottom = 8.dp))
@@ -583,9 +588,9 @@ private fun requestUnrestricted(ctx: Context, vm: MainViewModel) {
 private fun CoreRows(vm: MainViewModel) {
     val ctx = LocalContext.current
     val info = vm.coreInfo
-    val ver = info?.version ?: "加载中"
-    SettingsRow(LineIcons.Refresh, "yt-dlp $ver" + if (info?.active == true) "（已在线更新）" else "",
-        vm.coreStatus.ifEmpty { "网站改版导致解析失败时，更新内核通常就能恢复，不用等新的 App" },
+    val subtitle = vm.coreStatus.ifEmpty { info?.warning.orEmpty() }
+    SettingsRow(LineIcons.Refresh, info?.label ?: "yt-dlp 加载中",
+        subtitle.ifEmpty { "网站改版导致解析失败时，更新内核通常就能恢复，不用等新的 App" },
         subtitleColor = if (vm.coreStatus.startsWith("更新失败")) P.err else null,
         onClick = if (vm.coreBusy) null else ({ vm.updateCore() })) {
         if (vm.coreBusy) CircularProgressIndicator(progress = { vm.coreProgress }, modifier = Modifier.size(18.dp),
@@ -680,7 +685,10 @@ internal fun DuplicateDialog(item: VideoItem, hit: HistoryHit, vm: MainViewModel
         title = { Text("已经下载过了", color = P.text, fontSize = 18.sp) },
         text = { Text("「${item.title}」的「${hit.quality}」在 ${fmtTime(hit.ts)} 下载过，还要再下载一次吗？", color = P.text2, fontSize = 14.sp) },
         confirmButton = {
-            TextButton(onClick = { vm.duplicate = null; vm.startDownload(item); vm.toast("✓ 已加入下载") }) { Text("重新下载", color = P.accent) }
+            TextButton(onClick = {
+                vm.duplicate = null
+                vm.toast(if (vm.startDownload(item)) "✓ 已加入下载" else "未重复添加，请查看下载列表")
+            }) { Text("重新下载", color = P.accent) }
         },
         dismissButton = {
             Row {

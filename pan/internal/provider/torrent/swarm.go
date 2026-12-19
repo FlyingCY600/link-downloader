@@ -156,6 +156,8 @@ func (m *Manager) addTrackers(ctx context.Context, t *torrent.Torrent) {
 		return
 	}
 	add := func(list []string) {
+		m.trackerMu.Lock()
+		defer m.trackerMu.Unlock()
 		if info := t.Info(); info == nil || !isPrivate(info) {
 			t.AddTrackers([][]string{list}) // 种子这时已经关掉也没关系，BT 库会忽略
 		}
@@ -173,16 +175,25 @@ func (m *Manager) addTrackers(ctx context.Context, t *torrent.Torrent) {
 	}()
 }
 
-// ownTrackers：磁力链接拿到种子信息后发现是私有种子，Tracker 换回磁力链接自己带的那几个（own），
-// 公开的不再联系，也不记进种子信息里（下载时按记下的来）。
-// 链接自己一个都没带的照旧用公开的：里面没有谁的账号可以泄露，而私有种子又不走 DHT，去掉就没法下了。
-func ownTrackers(t *torrent.Torrent, own metainfo.AnnounceList) metainfo.MetaInfo {
-	mi := t.Metainfo()
-	if info := t.Info(); info != nil && isPrivate(info) && len(own.DistinctValues()) > 0 {
-		t.ModifyTrackers(own)
-		mi.AnnounceList = own.Clone()
+// 已确认 private。旧缓存可能混入当年自动补入的公开地址；没有个人密钥时，
+// 只能认出内置或本地公开清单中仍有的地址，不能猜别的地址是不是站点自己的。
+func (m *Manager) privateTrackers(list metainfo.AnnounceList) (out metainfo.AnnounceList) {
+	if keys := keyed(list); keys != nil {
+		return keys
 	}
-	return mi
+	known, _ := m.trackers()
+	for _, tier := range list {
+		var keep []string
+		for _, u := range tier {
+			if u != "" && !slices.Contains(known, u) && !slices.Contains(extraTrackers, u) {
+				keep = append(keep, u)
+			}
+		}
+		if len(keep) > 0 {
+			out = append(out, keep)
+		}
+	}
+	return out
 }
 
 // keyRe：Tracker 网址里一长串的个人密钥（…/announce.php?passkey=…、…/密钥/announce）。PT 站靠它认人，公开的 Tracker 没有。

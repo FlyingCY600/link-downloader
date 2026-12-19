@@ -81,6 +81,12 @@ object PyBridge {
     fun download(key: String, choice: String, outDir: String, cb: DownloadCallback, wantSubs: Boolean, pick: String = ""): JSONObject =
         JSONObject(module.callAttr("download", key, choice, outDir, cb, wantSubs, pick).toString())
 
+    fun videoResumeToken(key: String, choice: String): String =
+        module.callAttr("video_resume_token", key, choice).toString()
+
+    fun videoResume(token: String, outDir: String, cb: DownloadCallback): JSONObject =
+        JSONObject(module.callAttr("video_resume", token, outDir, cb).toString())
+
     /** 只下载其中一段的准备（见 android_bridge.clip_prepare、Clip.kt） */
     fun clipPrepare(key: String, choice: String, start: Double, end: Double, outDir: String, cb: DownloadCallback): JSONObject =
         JSONObject(module.callAttr("clip_prepare", key, choice, start, end, outDir, cb).toString())
@@ -99,16 +105,20 @@ object PyBridge {
         JSONObject(module.callAttr("comments_fetch", url, opts, outRoot, cb, ytKey).toString())
 
     /** 下载封面原图到 outDir：{path, ext} 或 {error} */
-    fun cover(key: String, outDir: String): JSONObject = JSONObject(module.callAttr("cover", key, outDir).toString())
+    fun cover(key: String, outDir: String, cb: DownloadCallback? = null): JSONObject =
+        JSONObject(module.callAttr("cover", key, outDir, cb).toString())
 
     /** 弹幕版（start、end：只要其中一段的弹幕，时间从 0 开始；area：显示范围，画面高度的百分之几）：下载弹幕并排好位置：{xml, layout, count} 或 {error} */
-    fun danmakuPrepare(key: String, choice: String, outDir: String, start: Double, end: Double, area: Int): JSONObject =
-        JSONObject(module.callAttr("danmaku_prepare", key, choice, outDir, start, end, area).toString())
+    fun danmakuPrepare(key: String, choice: String, outDir: String, start: Double, end: Double, area: Int,
+                       cb: DownloadCallback?): JSONObject =
+        JSONObject(module.callAttr("danmaku_prepare", key, choice, outDir, start, end, area, cb).toString())
 
     // ---------------------------------------------------------- 下载历史
-    fun historyAdd(key: String, choice: String, uri: String, size: Long, outputs: List<SavedOutput>, suffix: String = "") {
-        module.callAttr("history_add", key, choice, uri, size, suffix, JSONArray(outputs.map { it.json() }).toString())
-    }
+    fun historyAdd(key: String, choice: String, uri: String, size: Long, outputs: List<SavedOutput>, suffix: String = "") =
+        module.callAttr("history_add", key, choice, uri, size, suffix, JSONArray(outputs.map { it.json() }).toString()).toLong()
+
+    fun historyItem(id: Long) = module.callAttr("history_item", id).toString()
+        .takeUnless { it.isEmpty() || it == "null" }?.let { JSONObject(it) }
 
     fun outputIdentity(path: String): String = module.callAttr("output_identity", path).toString()
 

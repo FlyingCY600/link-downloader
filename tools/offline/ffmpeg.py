@@ -10,9 +10,296 @@ import time
 import unittest
 from unittest import mock
 from testkit import PROGRAMS, needs, needs_program
-from app import core, ffdl, task_store
+from app import core, ffdl, ffprog, task_store
 from .support import _Server, core_settings
 from . import _TMP
+
+
+class MergeQueueTest(unittest.TestCase):
+    def setUp(self):
+        self.settings = core_settings()
+        self.settings.max_concurrent = 3
+        self.manager = core.DownloadManager(lambda: self.settings, lambda t: None, lambda *a: None)
+        self.go = threading.Event()
+        self.release = threading.Event()
+        self.tasks = []
+        self.started = []
+        self.entered = []
+        for _ in range(7):
+            opt = core.QualityOption('视频', 'HD', 'v+a', 'video', streams=[('v', 16), ('a', 8)])
+            vid = core.ParsedVideo(url='u', info={'id': 'one'}, title='x', platform='test',
+                                   duration=None, uploader='', options=[opt])
+            self.tasks.append(core.DownloadTask(vid, opt, _TMP))
+            self.started.append(threading.Event())
+            self.entered.append(threading.Event())
+
+    def tearDown(self):
+        self.go.set()
+        self.release.set()
+        for t in self.manager.tasks:
+            for _ in range(200):
+                if t.status != core.QUEUED and t._settled.wait(0.02):
+                    break
+                time.sleep(0.01)
+            self.assertTrue(t._settled.is_set())
+            self.assertNotEqual(t.status, core.QUEUED)
+        self.assertEqual(self.manager._running, 0)
+
+    def run_queue(self, n, work):
+        def download(t):
+            i = self.tasks.index(t)
+            self.started[i].set()
+            self.go.wait(5)
+            work(i, t)
+            if t._stop:
+                self.manager._stopped(t)
+            else:
+                t.status = core.DONE
+        self.manager._download = download
+        for task in self.tasks[:n]:
+            self.manager.add(task)
+        self.go.set()
+
+    def merge(self, t):
+        self.manager._on_postprocess(t, {'status': 'started', 'postprocessor': 'Merger'})
+
+    def test_three_local_merges_allow_three_more_downloads(self):
+        def work(i, t):
+            if i < 3:
+                self.merge(t)
+                self.merge(t)  # 重复通知不能重复归还
+                self.entered[i].set()
+            self.release.wait(6)
+        self.run_queue(7, work)
+        self.assertTrue(all(e.wait(2) for e in self.entered[:3]))
+        self.assertTrue(self.started[5].wait(2), '三项在合并时，后面三项没有补满')
+        self.assertEqual((self.manager._running, self.manager.running_count()), (3, 6))
+        self.assertFalse(self.started[6].is_set())
+        self.assertFalse(self.manager.remove(self.tasks[0]))
+
+    def test_merge_backlog_bounded(self):
+        self.settings.max_concurrent = 1
+        def work(i, t):
+            self.merge(t)
+            self.entered[i].set()
+            self.release.wait(6)
+        self.run_queue(4, work)
+        self.assertTrue(self.entered[0].wait(2))
+        self.assertTrue(self.started[1].wait(2))
+        self.assertFalse(self.entered[1].wait(0.15))
+        self.assertFalse(self.started[2].is_set())
+
+    def test_stream_finished_and_early_postprocessors_keep_slot(self):
+        self.settings.max_concurrent = 1
+        def work(i, t):
+            self.manager._on_progress(t, {'status': 'finished', 'info_dict': {'format_id': 'v'}})
+            for pp in ('ThumbnailsConvertor', 'MoveFiles', 'Unknown'):
+                self.manager._on_postprocess(t, {'status': 'started', 'postprocessor': pp})
+            self.entered[i].set()
+            self.release.wait(6)
+        self.run_queue(2, work)
+        self.assertTrue(self.entered[0].wait(2))
+        self.assertFalse(self.started[1].wait(0.15))
+        self.assertEqual(self.manager._running, 1)
+
+    def test_subtitles_wait_and_take_priority(self):
+        self.settings.max_concurrent = 1
+        extra = threading.Event()
+        ready = threading.Event()
+        order = []
+        def work(i, t):
+            if i == 0:
+                self.merge(t)
+                ready.set()
+                t.filepath = os.path.join(_TMP, 'queue-extra.mp4')
+                t.save_subs = True
+                self.manager._download_extras(t, None)
+            elif i == 1:
+                self.release.wait(5)
+            else:
+                order.append('next')
+        self.settings.save_subs = True
+        fake = mock.MagicMock()
+        def fetch(*a, **kw):
+            order.append('subs')
+            extra.set()
+            return {}
+        fake.__enter__.return_value.process_ie_result.side_effect = fetch
+        with mock.patch.object(core, 'pick_subtitles', return_value=(['zh'], [])), \
+                mock.patch.object(core, 'base_options', return_value={}), mock.patch.object(core, 'new_ydl', return_value=fake), \
+                mock.patch.object(core, 'fix_hls_subs', return_value={}):
+            self.run_queue(3, work)
+            self.assertTrue(self.started[1].wait(2))
+            self.assertTrue(ready.wait(2))
+            self.assertFalse(extra.wait(0.15))
+            self.release.set()
+            self.assertTrue(extra.wait(2))
+            self.assertTrue(self.started[2].wait(2))
+            self.assertTrue(self.tasks[2]._settled.wait(2))
+            self.assertTrue(self.tasks[0]._settled.wait(2))
+        self.assertEqual(order, ['subs', 'next'])
+        self.assertEqual(self.tasks[0].status, core.DONE)
+
+    def test_cancel_returning_worker_and_failure_do_not_leak_slots(self):
+        self.settings.max_concurrent = 1
+        waiting = threading.Event()
+        self.manager.on_update = lambda t: waiting.set() if t.stage == '等待下载' else None
+        def work(i, t):
+            if i == 0:
+                self.merge(t)
+                if not self.manager._network_again(t):
+                    self.entered[i].set()
+            elif i == 1:
+                self.release.wait(5)
+                self.merge(t)
+                raise RuntimeError('合并失败')
+        self.run_queue(3, work)
+        self.assertTrue(waiting.wait(2))
+        self.manager.cancel(self.tasks[0])
+        self.assertTrue(self.entered[0].wait(2))
+        self.assertTrue(self.tasks[0]._settled.wait(2))
+        self.assertEqual(self.tasks[0].status, core.CANCELED)
+        self.assertFalse(self.started[2].is_set())
+        self.release.set()
+        self.assertTrue(self.started[2].wait(2))
+        self.assertTrue(self.tasks[1]._settled.wait(2))
+        self.assertEqual(self.tasks[1].status, core.FAILED)
+
+    def test_change_limit_wakes_waiting_merge(self):
+        self.settings.max_concurrent = 1
+        waiting = threading.Event()
+        self.manager.on_update = lambda t: waiting.set() if t.stage == '等待合并' else None
+        def work(i, t):
+            if i < 2:
+                self.merge(t)
+                self.entered[i].set()
+            self.release.wait(5)
+        self.run_queue(5, work)
+        self.assertTrue(waiting.wait(2))
+        self.assertFalse(self.entered[1].is_set())
+        self.settings.max_concurrent = 2
+        self.manager._schedule()
+        self.assertTrue(self.entered[1].wait(2))
+        self.assertTrue(self.started[3].wait(2))
+        self.assertEqual(self.manager._running, 2)
+        self.assertFalse(self.started[4].is_set())
+
+
+class PostProgressTest(unittest.TestCase):
+    """合并、转换时的进度和「还要多久」（2.9.2，群友：几小时的合集合并要等很久，不知道还要多久）"""
+    STEPS = ('bitrate=4521.3kbits/s\ntotal_size=1000\nout_time_us=2000000\nout_time=00:00:02.000000\nspeed=80x\nprogress=continue\n'
+             'bitrate=4521.3kbits/s\ntotal_size=5000\nout_time_us=6000000\nout_time=00:00:06.000000\nspeed=80x\nprogress=continue\n')
+
+    def test_fraction(self):
+        for seconds, size, want in ((10, 0, 0.6), (0, 10000, 0.5), (None, 10000, 0.5), (10, 10000, 0.6), (3, 0, 1.0), (0, 0, 0.0)):
+            self.assertAlmostEqual(ffprog.fraction(self.STEPS, seconds, size), want, msg=(seconds, size))
+        self.assertEqual(ffprog.fraction('', 10, 10000), 0.0)                                   # 还没写第一段
+        self.assertEqual(ffprog.fraction('total_size=N/A\nout_time_us=N/A\n', 10, 10000), 0.0)
+        self.assertAlmostEqual(ffprog.fraction('me_us=9\ntotal_size=1\nout_time_us=3000000\npro', 10, 0), 0.3)     # 从半截读起
+
+    def test_eta(self):
+        clock = [0.0]
+        m = ffprog.Eta(lambda: clock[0])
+        seen = []
+        for at, f in ((0, 0), (3, 0.05), (3.2, 0.07), (4, 0.15), (8, 0.55), (11, 0.85), (12, 0.85), (20, 0.85), (20, 0.5)):
+            clock[0] = at
+            seen.append(m.update(f))
+        # 等了 3 秒才开始干：从那里起算。头半秒不估。进度没动（挪索引那一步）接着倒数，估少了也不写 0。往回报的不理
+        self.assertEqual(seen, [None, None, None, 9, 5, 2, 1, 1, 1])
+        self.assertEqual(m.fraction, 0.85)
+        clock[0], m = 0.0, ffprog.Eta(lambda: clock[0])
+        m.update(0.001)
+        clock[0] = 5
+        self.assertIsNone(m.update(0.004))              # 才多了不到 1%：一除就是几十分钟，先不写
+        clock[0] = 6
+        self.assertEqual(m.update(0.02), 310)
+
+    def test_words(self):
+        self.assertEqual([ffprog.left_text(n) for n in (0, 59, 60, 185, 3725, 7200)],
+                         ['1 秒', '59 秒', '1 分', '3 分 5 秒', '1 小时 2 分', '2 小时'])
+        self.assertEqual([ffprog.post_text(*a) for a in ((None, None), (0, 5), (0.43, None), (0.431, 12), (1.0, 1))],
+                         ['', '', ' 43%', ' 43% · 还要约 12 秒', ' 99% · 还要约 1 秒'])           # 没做完不写 100%
+
+    def test_postprocessor_reports(self):
+        """给 ffmpeg 加上 -progress，另一个线程读它写的文件报给任务；ffmpeg 的参数、结果、出错都照原样"""
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor, FFmpegPostProcessorError
+        src = os.path.join(_TMP, 'post_in.ts')
+        with open(src, 'wb') as f:
+            f.write(b'x' * 4000)
+        calls, reports = [], []
+
+        def fake(self, input_path_opts, output_path_opts, **kw):
+            calls.append((input_path_opts, output_path_opts, kw))
+            steps = next((o[o.index('-progress') + 1] for _p, o in input_path_opts if '-progress' in o), None)
+            if steps is None:
+                return 'stderr text'
+            self.assertTrue(steps.startswith('file:'))
+            with open(steps[5:], 'w', encoding='utf-8') as f:
+                f.write(PostProgressTest.STEPS)
+            for _ in range(100):
+                if reports:
+                    break
+                time.sleep(0.05)
+            if kw.get('expected_retcodes') == (9,):
+                raise FFmpegPostProcessorError('boom')
+            return 'stderr text'
+        with mock.patch.object(FFmpegPostProcessor, 'real_run_ffmpeg', lambda pp, *a, **kw: fake(self, *a, **kw)), \
+                mock.patch.object(FFmpegPostProcessor, '_vd_ffprog', False, create=True):
+            ffprog._install()
+            with core.new_ydl({'quiet': True, 'vd_post_progress': reports.append}) as ydl:
+                pp = FFmpegPostProcessor(ydl)
+                pp.basename = 'ffmpeg'
+                self.assertEqual(pp.real_run_ffmpeg([(src, ['-f', 'mpegts'])], [(os.path.join(_TMP, 'post_out.mp4'), ['-c', 'copy'])]),
+                                 'stderr text')
+                (ins, outs, kw), = calls
+                self.assertEqual((ins[0][0], ins[0][1][0], ins[0][1][2:], outs, kw),
+                                 (src, '-progress', ['-f', 'mpegts'], [(os.path.join(_TMP, 'post_out.mp4'), ['-c', 'copy'])], {}))
+                self.assertEqual({k: reports[0][k] for k in ('pp', 'size', 'tail')}, {'pp': pp.pp_key(), 'size': 4000, 'tail': True})
+                self.assertAlmostEqual(ffprog.fraction(reports[0]['steps'], 10, 0), 0.6)
+                steps = ins[0][1][1][5:]
+                self.assertFalse(os.path.exists(steps))                          # 进度文件用完就删
+                reports.clear()
+                with self.assertRaises(FFmpegPostProcessorError):                # 出错照原样抛，文件一样删
+                    pp.real_run_ffmpeg([(src, [])], [(os.path.join(_TMP, 'post_out.mkv'), [])], expected_retcodes=(9,))
+                self.assertFalse(os.path.exists(calls[-1][0][0][1][1][5:]))
+                self.assertFalse(reports[-1]['tail'])
+            # 不是我们的任务（没给回调）：一个字不改
+            with core.new_ydl({'quiet': True}) as ydl:
+                pp = FFmpegPostProcessor(ydl)
+                pp.basename = 'ffmpeg'
+                pp.real_run_ffmpeg([(src, ['-f', 'mpegts'])], [(os.path.join(_TMP, 'post_out.mp4'), [])])
+                self.assertEqual(calls[-1][0], [(src, ['-f', 'mpegts'])])
+
+    def test_task_shows_progress(self):
+        s = core_settings()
+        updates = []
+        m = core.DownloadManager(lambda: s, updates.append, lambda *a: None)
+        opt = core.QualityOption('视频', 'HD', 'v+a', 'video', streams=[('v', 16), ('a', 8)])
+        vid = core.ParsedVideo(url='u', info={'id': 'one', 'duration': 10}, title='x', platform='test', duration=10, uploader='', options=[opt])
+        t = core.DownloadTask(vid, opt, _TMP)
+        report = lambda steps, pp='FixupM3u8', tail=True: m._on_post_progress(t, {'pp': pp, 'steps': steps, 'size': 10000, 'tail': tail})
+        report(self.STEPS)
+        self.assertIsNone(t.post)                       # 还没开始后处理：不理
+        with mock.patch.object(m, '_local_merge'):
+            m._on_postprocess(t, {'status': 'started', 'postprocessor': 'FixupM3u8'})
+        self.assertEqual((t.status, t.stage, t.post), (core.MERGING, '修复封装', None))
+        updates.clear()
+        report(self.STEPS)
+        self.assertAlmostEqual(t.post, 0.6 * (1 - ffprog.TAIL))         # MP4 最后还要挪索引：留出那一截
+        report(self.STEPS)
+        self.assertEqual(len(updates), 1)                               # 数字没变不动界面
+        t.video.info['duration'] = None
+        report(self.STEPS.replace('5000', '9000'), pp='ExtractAudio')   # 转音频、又不知道多长：大小对不上，不拿它当进度
+        self.assertAlmostEqual(t.post, 0.6 * (1 - ffprog.TAIL))
+        report(self.STEPS.replace('5000', '9000'), tail=False)
+        self.assertAlmostEqual(t.post, 0.9)
+        t.section = (100, 105)                                          # 只下一段：按这一段的长度
+        report(self.STEPS.replace('6000000', '4900000'), tail=False)
+        self.assertAlmostEqual(t.post, 0.98)
+        m._on_postprocess(t, {'status': 'finished', 'postprocessor': 'FixupM3u8', 'info_dict': {}})
+        self.assertEqual((t.post, t.post_eta), (None, None))            # 后面的弹幕版、放字幕有自己的进度
+        report(self.STEPS)
+        self.assertIsNone(t.post)
 
 
 class LiveTest(unittest.TestCase):

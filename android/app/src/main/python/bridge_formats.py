@@ -79,7 +79,7 @@ def _phone_options(info):
             elif o.res >= 1440:
                 options.insert(same[-1] + 1, o)
         else:
-            pos = next((i for i, x in enumerate(options) if x.kind != 'video' or (x.res or 0) < o.res), len(options))
+            pos = next((i for i, x in enumerate(options) if x.kind != 'video' or x.video_order < o.video_order), len(options))
             options.insert(pos, o)
     opus = [f for f in info.get('formats') or [] if _is_opus(f) and f.get('vcodec') == 'none']
     # 和电脑版选音频的规则一致：原声音轨优先，不要动态范围压缩（drc）的，码率高的优先
@@ -105,7 +105,7 @@ def _phone_options(info):
             label = f'全部 {len(imgs)} 张图片 · 其中 {n} 张存成动态照片（相册里长按会动）' if len(imgs) > 1 else '存成动态照片（相册里长按会动）'
             options.insert(1, core.QualityOption(label=label, tag=core.GALLERY_TAG, format='gallery+motion', kind='gallery',
                                                  streams=[('gallery', 0)]))
-    # 无损音轨：手机上没有 ffmpeg 转存 .flac，原样保存（MP4 容器里的 FLAC，存成 .m4a，播放器都能放）
+    # 无损音轨：手机上的 FFmpeg 只在合并和转 MP4 时用，这里不转存 .flac，原样保存（MP4 容器里的 FLAC，存成 .m4a，播放器都能放）
     for o in options:
         if o.convert == 'flac':
             o.convert = ''

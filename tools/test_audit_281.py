@@ -148,6 +148,25 @@ class OwnershipTest(Case):
                     self.assertTrue(Path(base + ext).exists())
                     self.assertEqual(Path(base + ext).read_bytes(), b'user')
 
+    def test_cancel_silent_render(self):
+        import subprocess
+        from app import ffmpeg_runner
+        for silent in ('', 'import os; os.close(1); '):
+            # 第二种编码器已关掉进度管道，但进程仍然挂着。最晚三秒自行退出，旧实现也不会拖死测试。
+            cmd = [sys.executable, '-c', 'import time; ' + silent + 'time.sleep(3)']
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as proc:
+                begin = time.monotonic()
+                try:
+                    with self.assertRaises(InterruptedError):
+                        ffmpeg_runner.read_render(proc, 1, None, lambda: time.monotonic() - begin > .25)
+                    self.assertLess(time.monotonic() - begin, 2.5)
+                    self.assertIsNotNone(proc.poll())
+                    self.assertTrue(proc.stdout.closed and proc.stderr.closed)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+
     def test_render_closes_pipes(self):
         from app import ffmpeg_runner
         for stop in (False, True):
@@ -177,6 +196,65 @@ class OwnershipTest(Case):
         self.assertEqual(out.read_bytes(), b'user')
         self.assertEqual((work[0] / 'dm.ass').read_bytes(), b'other')
         self.assertFalse((work[0] / 'out.mp4').exists())
+
+    def test_render_target_before_work_dir(self):
+        """目标检查后、建立转码目录前，同名文件到场或替换掉原件，都不能接管。"""
+        from app import danmaku, ffmpeg_runner, gif
+        from app.core import manager as queue
+
+        def encode(cmd, cwd, *args, **kw):
+            Path(kw.get('render_path') or Path(cwd) / cmd[-1]).write_bytes(b'rendered')
+
+        def source(data):
+            t = pc_task(self.d)
+            t.filepath = t.files.temp(str(self.d / 'same.mp4'))
+            Path(t.filepath).write_bytes(data)
+            t.files.finished(t.filepath)
+            return t
+
+        self.put('ffmpeg.exe', b'')
+        self.swap(queue, ffmpeg_dir=lambda: str(self.d))
+        self.swap(danmaku, _has_cover=lambda *a: False, _encoder_args=lambda *a: [])
+        self.swap(ffmpeg_runner, run_ffmpeg=encode)
+        self.swap(gif, run_ffmpeg=encode)
+        other = source(b'other')
+        for kind, suffix in (('gif', '.gif'), ('burn', core.BURNED_MARK + '.mp4')):
+            neighbor = Path(other.filepath).with_name('same' + suffix)
+            neighbor.write_bytes(b'other output')
+            other.files.finished(str(neighbor))
+            for mode in ('new', 'own', 'arrival', 'replacement'):
+                with self.subTest(kind=kind, mode=mode):
+                    t = source(b'original')
+                    t.overwrite = True
+                    src = Path(t.filepath)
+                    base = os.path.splitext(t.filepath)[0]
+                    out = Path(base + suffix)
+                    if mode in ('own', 'replacement'):
+                        out.write_bytes(b'previous')
+                        t.files.finished(str(out))
+                    conflict = mode in ('arrival', 'replacement')
+
+                    def arrive(*a):
+                        if conflict:
+                            os.replace(self.put('incoming', b'foreign'), out)
+                        return 200, 200, 25, 1
+
+                    if kind == 'gif':
+                        with mock.patch.object(gif, '_probe', arrive):
+                            with self.assertRaises(OSError) if conflict else contextlib.nullcontext():
+                                manager()._make_gif(t)
+                    else:
+                        ass = base + '.danmaku.ass'
+                        Path(ass).write_bytes(b'subtitle')
+                        t.files.finished(ass)
+                        manager(arrive)._burn_danmaku(t, base, config.Settings(keep_original=True))
+                        self.assertEqual(bool(t.burned_path), not conflict)
+                        self.assertEqual(Path(ass).read_bytes(), b'subtitle')
+                    self.assertEqual(out.read_bytes(), b'foreign' if conflict else b'rendered')
+                    if conflict or kind == 'burn':
+                        self.assertEqual(src.read_bytes(), b'original')
+                    self.assertEqual(Path(other.filepath).read_bytes(), b'other')
+                    self.assertEqual(neighbor.read_bytes(), b'other output')
 
     @needs('PySide6')
     def test_batch_remove_acknowledgement(self):
@@ -214,7 +292,12 @@ class OwnershipTest(Case):
                 self.assertIn(1, w.pan_batches)
                 self.assertFalse(dropped or changes)
                 remove()
-                calls[1][1](None, '')
+                events.clear()
+                calls[1][1]({'kept': 2, 'failed': 2, 'deleted': 3, 'missing': 1,
+                             'items': [{'status': 'kept', 'reason': 'requested'}, {'status': 'kept', 'reason': 'changed'}]}, '')
+                self.assertEqual(len(events), 1)
+                self.assertIn('保留 1', events[0])
+                self.assertIn('未能删除 2', events[0])
                 self.assertEqual(dropped, [1])
                 self.assertEqual(changes, [(1, 'cleared')])
                 self.assertEqual(list(w.pan_batches), [2])
@@ -1523,9 +1606,15 @@ class PanClientTest(Case):
     def test_login_warning(self):
         from app import gui
         win = SimpleNamespace(notice=mock.Mock(), _pan_retry_engine=mock.Mock(), _pan_apply_proxy=mock.Mock(),
-                              pan_batches={}, settings_panel=None)
+                              pan_batches={}, settings_panel=None, _pan_receipts={'previous': -1})
         gui.MainWindow._pan_on_ready(win, {'loginWarning': '已备份'})
+        self.assertEqual({}, win._pan_receipts)
         win.notice.show_notice.assert_called_once_with('已备份')
+        gui.MainWindow._pan_on_ready(win, {'loginWarning': '已备份', 'cleanup': {'retained': 3, 'pending': 2}})
+        warning = win.notice.show_notice.call_args.args[0]
+        self.assertIn('已备份', warning)
+        self.assertIn('保留 3', warning)
+        self.assertIn('待清理 2', warning)
 
     def test_bad_line_then_exit(self):
         from app import pan
@@ -1601,12 +1690,13 @@ class PanClientTest(Case):
         from app import gui, pan
         client = pan.Engine()
         client.start = mock.Mock()
+        sent, refreshes = [], []
         win = SimpleNamespace(pan=client, settings=SimpleNamespace(download_dir='test'),
-                              notice=mock.Mock(), _append_log=mock.Mock())
+                              notice=mock.Mock(), _append_log=mock.Mock(),
+                              _pan_refresh_views=lambda: refreshes.append((client._list_failed, len(sent))))
         for name in ('_pan_failed', '_pan_retry_engine'):
             setattr(win, name, getattr(gui.MainWindow, name).__get__(win))
         client.failed.connect(win._pan_failed)
-        sent = []
         client._send = lambda msg: sent.append(msg['method']) or True
         client._dispatch({'event': 'ready', 'data': {}})
         for rid, result in enumerate([None, {}, [{'id': 'a'}, None]], 1):
@@ -1617,8 +1707,10 @@ class PanClientTest(Case):
         msg, button, retry = win.notice.show_notice.call_args.args
         self.assertIn('列表', msg)
         self.assertEqual(button, '重试')
+        self.assertEqual(refreshes, [(True, 3)])
         retry()
         retry()
+        self.assertEqual(refreshes, [(True, 3), (False, 4), (False, 4)])
         self.assertEqual(sent, ['listTasks'] * 4)
         client.start.assert_not_called()
         client._dispatch({'id': 4, 'result': []})
@@ -1670,8 +1762,10 @@ class PanClientTest(Case):
         from app import gui, pan
         client = pan.Engine()
         client.start = mock.Mock()
+        refreshes = []
         win = SimpleNamespace(pan=client, settings=SimpleNamespace(download_dir='test'),
-                              notice=mock.Mock(), _append_log=mock.Mock())
+                              notice=mock.Mock(), _append_log=mock.Mock(),
+                              _pan_refresh_views=lambda: refreshes.append(client.start.call_count))
         for name in ('_pan_failed', '_pan_retry_engine'):
             self.assertTrue(hasattr(gui.MainWindow, name))
             setattr(win, name, getattr(gui.MainWindow, name).__get__(win))
@@ -1680,11 +1774,13 @@ class PanClientTest(Case):
         msg, button, retry = win.notice.show_notice.call_args.args
         self.assertTrue(msg)
         self.assertEqual(button, '重试')
+        self.assertEqual(refreshes, [0])
         retry()
         client.start.assert_called_once_with('test')
         client.proc = SimpleNamespace(poll=lambda: None)
         retry()
         self.assertEqual(client.start.call_count, 1)
+        self.assertEqual(refreshes, [0, 1, 1])
 
     def test_dead_engine_clears_progress(self):
         from app import pan
@@ -1787,6 +1883,32 @@ class StabilityTest(Case):
         self.assertEqual(len(seen.output), 1)
         self.assertIn(task.error, seen.output[0])
 
+
+    def test_concurrent_save(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.swap(config, CONFIG_PATH=self.d / 'settings.json')
+        first, second, release = threading.Event(), threading.Event(), threading.Event()
+        write = config.fsutil.write_json
+
+        def slow(path, data, **kw):
+            if data['nickname'] == 'old':
+                first.set()
+                release.wait(3)
+            else:
+                second.set()
+            write(path, data, **kw)
+
+        with mock.patch.object(config.fsutil, 'write_json', slow), ThreadPoolExecutor(2) as pool:
+            a = pool.submit(config.Settings(nickname='old').save)
+            self.assertTrue(first.wait(2))
+            b = pool.submit(config.Settings(nickname='new').save)
+            try:
+                self.assertFalse(second.wait(0.25), '前一次保存没写完，后一次已经在替换同一个文件')
+            finally:
+                release.set()
+            a.result()
+            b.result()
+        self.assertEqual(config.Settings.load().nickname, 'new')
 
     def test_R1_config(self):
         """设置文件写坏了一处：照样打得开，坏的那一项用默认值，别的设置都还在"""

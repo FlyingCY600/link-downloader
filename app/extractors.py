@@ -223,6 +223,8 @@ class _Pace:
     def wait(self):
         with self.lock:
             now = time.monotonic()
+            if now < self.blocked:
+                self.captcha()
             self.next = max(self.next, now - self.burst * self.every) + self.every
             delay = self.next - now
         if delay > 0:
@@ -236,7 +238,7 @@ class _Pace:
         raise ExtractorError('抖音要求人机验证（这个网络解析得太频繁了）：过一个小时左右再试', expected=True)
 
 
-_douyin_pace = _Pace(20, 4)
+_douyin_pace = _Pace(6, 4)
 
 
 def _keep_douyin_item(a):
@@ -480,39 +482,65 @@ class DouyinShareIE(InfoExtractor):
         raise ExtractorError(f'抖音未返回作品数据{"：" + reason if reason else "（可能已删除或设为私密）"}',
                              expected=True)
 
-    def _probe(self, aweme_id, play_url, ratio):
-        """取这一档开头的 64 KB，返回 (文件多大, 内容)。每次给的下载节点不一样，碰上连不上的就再要一次
-        （以前只试一次，等到超时就当作没有这个清晰度）。"""
-        for attempt in (1, 2):
-            urlh = self._request_webpage(
+    def _probe(self, aweme_id, play_url, ratio, source_side=0):
+        """只读有限的头尾数据。大文件的 moov 常在末尾，不能把验证页或空响应当作视频。"""
+        lower = None
+        for _ in range(3 if ratio == 'default' else 2):
+            h = self._request_webpage(
                 Request(play_url, headers={**self._HEADERS, 'Range': 'bytes=0-65535'}, extensions={'timeout': 8}),
                 aweme_id, f'探测清晰度 {ratio}', fatal=False)
-            if not urlh:
+            if not h:
                 continue
-            size = int_or_none(self._search_regex(
-                r'/(\d+)$', urlh.headers.get('Content-Range') or '', 'size', default=None))
             try:
-                head = urlh.read()
-            except TransportError as e:
-                self.report_warning(f'探测清晰度 {ratio} 时断开：{e}', aweme_id)
+                final = h.url
+                span = re.fullmatch(r'bytes 0-(\d+)/(\d+)', h.headers.get('Content-Range') or '', re.I)
+                if h.status == 206 and not span:
+                    continue
+                size = int(span[2]) if span else int_or_none(h.headers.get('Content-Length'))
+                head = h.read(65536)
+                if '验证码中间页'.encode() in head[:3000]:
+                    _douyin_pace.captcha(found=True)
+                if head[4:8] != b'ftyp' or (span and len(head) != min(65536, int(span[1]) + 1)):
+                    continue
+            except TransportError:
                 continue
+            finally:
+                h.close()
             rest = mp4_info_range(head, size) if not all(probe_mp4_header(head)) else None
-            if rest:            # 画面信息不在开头：再取一小段
-                try:
-                    more = self._request_webpage(
-                        Request(urlh.url, headers={**self._HEADERS, 'Range': f'bytes={rest[0]}-{rest[1]}'},
-                                extensions={'timeout': 8}), aweme_id, f'读取 {ratio} 的画面信息', fatal=False)
-                    t = time.time()
-                    while more and more.status == 206 and time.time() - t < 4 and (part := more.read(32768)):
-                        head += part
-                        if all(probe_mp4_header(head)):     # 够了就停（有的下载节点很慢）
-                            break
-                    if more:
+            if rest:
+                more = self._request_webpage(
+                    Request(final, headers={**self._HEADERS, 'Range': f'bytes={rest[0]}-{rest[1]}'},
+                            extensions={'timeout': 8}), aweme_id, f'读取 {ratio} 的画面信息', fatal=False)
+                if more:
+                    try:
+                        span = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', more.headers.get('Content-Range') or '', re.I)
+                        if (more.status == 206 and span and int(span[1]) == rest[0]
+                                and int(span[2]) <= rest[1] and (not size or int(span[3]) == size)):
+                            left, until = int(span[2]) - rest[0] + 1, time.monotonic() + 4
+                            while left > 0 and time.monotonic() < until:
+                                part = more.read(min(left, 32768))
+                                if not part:
+                                    break
+                                head += part
+                                left -= len(part)
+                                if all(probe_mp4_header(head)):
+                                    break
+                    except TransportError:
+                        pass
+                    finally:
                         more.close()
-                except TransportError:
-                    pass
-            return size, head
-        return None, b''
+            dims = probe_mp4_header(head)[:2]
+            if not all(dims):
+                continue
+            result = size, head, final if final.startswith('https://') and final != play_url else None
+            if ratio == 'default' and min(dims) < source_side:
+                if lower is None:
+                    # 同一个入口有时先给较低档。至多补问一次，仍不可用就列出核实过的档位。
+                    lower = min(dims), result
+                    continue
+                return lower[1] if lower[0] > min(dims) else result
+            return result
+        return lower[1] if lower else (None, b'', None)
 
     def _extract_formats(self, aweme_id, video):
         uri = traverse_obj(video, ('play_addr', 'uri'))
@@ -525,23 +553,22 @@ class DouyinShareIE(InfoExtractor):
                      'width': src_w, 'height': src_h, 'http_headers': self._HEADERS}]
 
         formats, seen_sizes = [], {}
+        source_side = min(src_w or 0, src_h or 0)
         for ratio in self._RATIOS:
             play_url = f'https://aweme.snssdk.com/aweme/v1/play/?video_id={uri}&ratio={ratio}&line=0'
-            size, head = self._probe(aweme_id, play_url, ratio)
+            size, head, verified = self._probe(aweme_id, play_url, ratio, source_side)
             if not head:
                 continue
             width, height, vcodec = probe_mp4_header(head)
-            if size and size in seen_sizes:
-                # 同一个文件（请求的清晰度不存在时服务器会回落到别的档位），原画优先标注
+            identity = size, width, height, vcodec
+            if size and identity in seen_sizes:
                 if ratio == 'default':
-                    seen_sizes[size]['format_note'] = '原画'
-                    seen_sizes[size]['format_id'] = 'original'
+                    # 同一份文件也必须换成原画入口，低档地址下次可能返回另一份。
+                    seen_sizes[identity].update(format_note='原画', format_id='original', url=play_url, vd_verified_url=verified)
                 continue
-            if not (width and height) and src_w and src_h:       # 读不出来：按名字估（720p = 短边 720）
-                k = 1 if ratio == 'default' else min(1, int(ratio[:-1]) / min(src_w, src_h))
-                width, height = round(src_w * k), round(src_h * k)
             fmt = {
                 'url': play_url,
+                'vd_verified_url': verified,
                 'format_id': 'original' if ratio == 'default' else ratio,
                 'format_note': '原画' if ratio == 'default' else None,
                 'ext': 'mp4',
@@ -554,15 +581,18 @@ class DouyinShareIE(InfoExtractor):
             }
             formats.append(fmt)
             if size:
-                seen_sizes[size] = fmt
+                seen_sizes[identity] = fmt
         if not formats:
             raise ExtractorError('无法获取视频地址', expected=True)
         for f in formats:
             f['quality'] = (min(f['width'], f['height']) if f.get('width') and f.get('height') else 0)
         # 有的视频 default 给的不是原文件，是省流量的小文件（比如别的档有 1080p，它是 720p 的 H.265）：不能叫「原画」
         rank = lambda f: (f['quality'], f.get('filesize') or 0)         # noqa: E731
+        best = max(map(rank, formats))
         for f in formats:
-            if f['format_note'] and rank(f) < max(map(rank, formats)):
+            if f['quality'] == best[0] and source_side > best[0]:
+                f['vd_unconfirmed'] = True
+            if f['format_note'] and (rank(f) < best or f['quality'] < source_side):
                 f.update(format_note=None, format_id='default')
         return formats
 
@@ -969,6 +999,76 @@ class XiaoHongShuNoteIE(InfoExtractor):
 YUANBAO_PAGE = '腾讯元宝网页'
 
 
+class BilibiliOpusIE(InfoExtractor):
+    """B站 的图文：动态里的图片、专栏文章。现在都是 bilibili.com/opus/<编号> 这种网页，旧的专栏地址（read/cv…）会跳过去。
+    yt-dlp 只认动态里的视频，图文报「No valid video URL found」。
+
+    网页里的 window.__INITIAL_STATE__ → detail.modules：正文里一段段的图（module_content.paragraphs[].pic.pics）和
+    顶上的大图（module_top.display.album.pics，文章里的头几张会在这里再出现一次），都是原图地址，不用登录。实况图带 live_url。
+    不是图文的动态（视频、转发、纯文字）这个网页里没有数据：交回 yt-dlp 的 BiliBiliDynamic。"""
+    IE_NAME = 'bilibili:opus'
+    IE_DESC = 'B站'
+    _VALID_URL = r'''(?x)https?://(?:
+        (?:(?:www|m)\.)?bilibili\.com/(?:opus|dynamic)/(?P<id>\d+)|
+        t\.bilibili\.com/(?P<dyn>\d+)|
+        (?:(?:www|m)\.)?bilibili\.com/read/(?:cv|mobile/|mobile\?id=)(?P<cv>\d+)
+    )'''
+    _HEADERS = {'User-Agent': DESKTOP_UA, 'Referer': 'https://www.bilibili.com/'}
+
+    def _real_extract(self, url):
+        m = self._match_valid_url(url)
+        post_id, cv = m.group('id') or m.group('dyn'), m.group('cv')
+        page = f'https://www.bilibili.com/read/cv{cv}/' if cv else f'https://www.bilibili.com/opus/{post_id}'
+        webpage, urlh = self._download_webpage_handle(page, post_id or cv, '下载图文页', headers=self._HEADERS)
+        post_id = post_id or self._search_regex(r'/opus/(\d+)', urlh.url, 'opus id', default=None) or f'cv{cv}'
+        detail = traverse_obj(self._search_json(r'window\.__INITIAL_STATE__\s*=', webpage, 'initial state', post_id, default={}),
+                              ('detail', {dict})) or {}
+        images = self._images(detail)
+        if not images:
+            return self._not_images(post_id, cv)
+        modules = traverse_obj(detail, ('modules', ..., {dict}))
+        author = traverse_obj(modules, (..., 'module_author', {dict}), get_all=False) or {}
+        text = '\n'.join(filter(None, (
+            ''.join(traverse_obj(para, ('text', 'nodes', ..., ('word', 'rich'), ('words', 'text'), {str})))
+            for para in traverse_obj(modules, (..., 'module_content', 'paragraphs', ..., {dict})))))
+        title = traverse_obj(modules, (..., 'module_title', 'text', {str}), get_all=False) or \
+            re.sub(r'\s*-\s*哔哩哔哩\s*$', '', traverse_obj(detail, ('basic', 'title', {str})) or '') or text
+        return gallery_info({
+            'id': post_id, 'title': ' '.join(title.split())[:100] or f'B站图文_{post_id}', 'description': text or None,
+            'uploader': author.get('name'), 'uploader_id': str(author['mid']) if author.get('mid') else None,
+            'timestamp': int_or_none(author.get('pub_ts')),
+            'like_count': int_or_none(traverse_obj(modules, (..., 'module_stat', 'like', 'count'), get_all=False)),
+            'comment_count': int_or_none(traverse_obj(modules, (..., 'module_stat', 'comment', 'count'), get_all=False)),
+            'webpage_url': f'https://www.bilibili.com/opus/{post_id}' if post_id.isdigit() else page,
+        }, images)
+
+    def _images(self, detail):
+        out, seen = [], set()
+        for pic in traverse_obj(detail, ('modules', ..., 'module_content', 'paragraphs', ..., 'pic', 'pics', ..., {dict})) + \
+                traverse_obj(detail, ('modules', ..., 'module_top', 'display', 'album', 'pics', ..., {dict})):
+            src = re.sub(r'^(?:https?:)?//', 'https://', pic.get('url') or '').split('@')[0]       # @ 后面是缩小、转格式的参数
+            if not url_or_none(src) or src in seen:
+                continue
+            seen.add(src)
+            img = {'url': src, 'width': int_or_none(pic.get('width')), 'height': int_or_none(pic.get('height')),
+                   'http_headers': self._HEADERS, 'thumb': src + '@480w.webp'}
+            live = url_or_none(re.sub(r'^//', 'https://', pic.get('live_url') or ''))
+            if live:
+                img['live'] = {'url': live, 'ext': 'mp4'}
+            out.append(img)
+        return out
+
+    def _not_images(self, post_id, cv):
+        """没有图：可能是带视频的动态，问 yt-dlp 原来的解析器；它也找不到就说清楚"""
+        if not cv and post_id.isdigit():
+            try:
+                return self._downloader.get_info_extractor('BiliBiliDynamic').extract(f'https://t.bilibili.com/{post_id}')
+            except ExtractorError:
+                pass
+        raise ExtractorError('这条 B站 动态 / 专栏里没有找到图片或视频：转发和纯文字的下载不了；'
+                             '仅粉丝可见或已删除的也读不到（可以在「网站登录」里登录 B站 后再试）', expected=True)
+
+
 class WeixinChannelsIE(InfoExtractor):
     """微信视频号。微信自己的网页只给标题和封面，视频要在微信里看；腾讯元宝的网页也能看。所以分两步，
     都是那两个网页自己会发的请求，没有签名，也不用抓包、装证书：
@@ -1069,7 +1169,7 @@ class WeixinChannelsIE(InfoExtractor):
         return round(float(m.group(1)) * {'': 1, '万': 1e4, '亿': 1e8}[m.group(2)]) if m else None
 
 
-CUSTOM_EXTRACTORS = (DouyinShareIE, DouyinMixIE, KuaishouShareIE, XiaoHongShuNoteIE, WeixinChannelsIE)
+CUSTOM_EXTRACTORS = (DouyinShareIE, DouyinMixIE, KuaishouShareIE, XiaoHongShuNoteIE, BilibiliOpusIE, WeixinChannelsIE)
 
 
 # 本程序会替换的内核接口。每组一起安装一次；FFmpeg 和 X 各有两个互相依赖的入口。
@@ -1091,6 +1191,8 @@ PATCHES = {
     'ffmpeg': [('downloader.external', 'FFmpegFD', '_call_downloader', 'self tmpfilename info_dict'),
                ('downloader.external', '', 'Popen', 'args *remaining :env? :text? :shell? **kwargs')],
     'urlopen': [('YoutubeDL', 'YoutubeDL', 'urlopen', 'self req')],
+    'ffprog': [('postprocessor.ffmpeg', 'FFmpegPostProcessor', 'real_run_ffmpeg',
+                'self input_path_opts output_path_opts :expected_retcodes?')],
 }
 _patch_lock = threading.RLock()
 _attempted = set()
@@ -1287,6 +1389,21 @@ def _mark_tweet_gifs(ie, result, twid):
     return result
 
 
+def _tweet_gif_at(status, index):
+    """链接写着「/video/N」、第 N 个媒体却是动图时，返回这个媒体；不是这种情况返回 None。
+    X 手机端分享动图给的就是这种链接，yt-dlp 只认 type 是 video 的，会报「Media #N is not a video」。
+    第 N 个怎么数和 yt-dlp 一样：先看本条推文的全部媒体（图片也算），本条没有再看引用的那条。"""
+    media = traverse_obj(status, ((None, 'quoted_status'), 'extended_entities', 'media', int(index) - 1, {dict}), get_all=False)
+    return media if media and media.get('type') == 'animated_gif' else None
+
+
+def _pick_tweet_media(result, media):
+    """整条推文的解析结果里只留指定的那个媒体（按媒体编号对）；对不上就整条都给，不让解析落空"""
+    mid = str(media.get('id_str') or media.get('id') or '')
+    entries = list(result.get('entries') or []) if result.get('_type') == 'playlist' else [result]
+    return next((e for e in entries if mid and str((e or {}).get('id') or '') == mid), result)
+
+
 def _patch_twitter():
     from yt_dlp.extractor import twitter as tw
     ie_cls = tw.TwitterIE
@@ -1310,6 +1427,10 @@ def _patch_twitter():
         photos = _tweet_photos(status)
         if photos and not _tweet_has_video(status):
             return _tweet_gallery(self, status, twid, photos)
+        gif = _tweet_gif_at(status, index) if index else None
+        if gif:     # 「…/video/2」指的是动图：按不带编号的链接解析整条，再只留这一个（和指向视频时一样）
+            whole = orig_extract(self, url[:self._match_valid_url(url).end('id')])
+            return _mark_tweet_gifs(self, _pick_tweet_media(whole, gif), twid)
         result = _mark_tweet_gifs(self, orig_extract(self, url), twid)
         if not photos or index:
             return result

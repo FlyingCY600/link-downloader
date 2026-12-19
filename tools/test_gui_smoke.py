@@ -480,6 +480,28 @@ def open_cover():
 
 
 # ------------------------------------------------------------ 测试
+class SnapshotTextTest(unittest.TestCase):
+    def test_temp_path_with_spaces(self):
+        box = r'C:\测试 Temp [QA]\vd-test-a_b'
+        with mock.patch.object(kit, 'BOX', box):
+            self.assertEqual(kit._plain(r'C:\测试 T…A]\vd-test-a_b\下载\评论'), '<路径>')
+            self.assertEqual(kit._plain(r'C:\测… Temp [QA]\vd-test-a_b\下载 [灰]'), '<路径> [灰]')
+            details = box.replace('_', '_\u200b')
+            self.assertEqual(kit._plain(f'{details} 下一步'), '<路径> 下一步')
+            with mock.patch.object(kit, 'BOX', box + '_'):
+                self.assertEqual(kit._plain(f'{details}_\u200b\\下载 下一步'), '<路径> 下一步')
+            url = 'https:/\u200b/\u200bexample.com/\u200bpage'
+            self.assertEqual(kit._plain(url), url)
+            self.assertEqual(kit._plain(f'{box} {url}'), f'<路径> {url}')
+            wrapped = box.replace('\\', '\\\u200b')
+            self.assertEqual(kit._plain(f'位置 {wrapped}\\设置 下一步'), '位置 <路径> 下一步')
+            self.assertEqual(kit._plain(rf'已存到 {box}\下载 打开文件夹'), '已存到 <路径> 打开文件夹')
+            self.assertEqual(kit._plain(f'<b>{box}</b> 再试'), '<路径> 再试')
+            self.assertEqual(kit._plain('c:/测试 Temp [QA]/vd-test-a_b/下载，继续'), '<路径>，继续')
+            self.assertEqual(kit._plain(rf'{box}-other\下载'), r'<路径> Temp [QA]\vd-test-a_b-other\下载')
+            self.assertEqual(kit._plain(r'D:\下载 打开 取消'), '<路径> 打开 取消')
+
+
 @needs('PySide6')
 class DialogTest(kit.Smoke):
     def test_every_dialog_is_listed(self):
@@ -619,6 +641,40 @@ class PageTest(kit.Smoke):
             self.assertEqual([c.args for c in nav.call_args_list], [('parse',)])
             self.assertTrue(any('未识别 1' in c.args[0] and '重复或已有 1' in c.args[0] for c in messages.call_args_list))
             self.assertFalse(WIN.task_views)
+
+    def test_history_late_reply(self):
+        kit.seed()
+        WIN._go('history')
+        kit.settle()
+        bg, replies = WIN._bg, []
+
+        def hold(work, done=None, what=''):
+            if what == '读取历史记录':
+                replies.append((done, work()))
+            else:
+                return bg(work, done, what)
+
+        with mock.patch.object(WIN, '_bg', hold):
+            for first, last, mode in ((2, 3, 'downloads'), (3, 0, 'parses')):
+                WIN.hist_filters.itemAt(first).widget().click()
+                WIN.hist_filters.itemAt(last).widget().click()
+                self.assertEqual(len(replies), 2)
+                with mock.patch.object(WIN, '_apply_history', wraps=WIN._apply_history) as apply:
+                    for done, result in reversed(replies):
+                        done(result)
+                    apply.assert_called_once_with(replies[-1][1])
+                self.assertEqual(WIN.hist_mode, mode)
+                replies.clear()
+            # 点击遍历每次都重置窗口。上次的下载记录可能在重置后才送到。
+            WIN._show_downloads_here()
+            done, result = replies[-1]
+            self.assertTrue(result['recs'])
+            kit.reset()
+            self.assertEqual(WIN.hist_mode, 'parses')
+            with mock.patch.object(WIN, '_apply_history') as apply:
+                done(result)
+                apply.assert_not_called()
+        kit.settle()
 
     def test_history_views(self):
         old = kit.seed(more=80)
@@ -918,6 +974,41 @@ class CardTest(kit.Smoke):
             return card
         kit.click_all(fresh, skip)
 
+    def test_narrow_result_height(self):
+        """长标题、换行标签和失败原因不能被下载栏和操作按钮盖住。"""
+        from PySide6.QtWidgets import QPushButton
+        old = WIN.size()
+        self.addCleanup(WIN.resize, old)
+        WIN.resize(980, 700)
+        video, gallery, page = kit.parse('video', 'gallery', 'page')
+        video.video.title = '很长的标题' * 40
+        video.video.collection = kit.collection_info(entries=None)
+        WIN._render_result(video)
+        kit.settle()
+        WIN._show_badge(video.token, [dict(exists=True, quality='1080p 弹幕版 ' * 12, ts=1, filepath='test')])
+        with mock.patch.object(WIN, '_core_new', '2099.01.01'):
+            kit.fail(page, explain.MAYBE, outdated=True)
+            page.why = explain.Why('加载失败', '请检查网络连接并稍后重试。' * 26, explain.MAYBE, 'x.com')
+            WIN._render_result(page)
+            cards = (video.card, gallery.card, page.card)
+            for width in (None, 560, 820, 560):
+                if width:
+                    for card in cards:
+                        card.setFixedWidth(width)
+                kit.spin(least=12)
+                if not width:
+                    self.assertLessEqual(page.card.width(), WIN.res_scroll.viewport().width())
+                self.assertFalse(any(a.geometry().intersects(b.geometry()) for a in cards for b in cards if a is not b))
+                for row in (video, gallery, page):
+                    with self.subTest(width=width, url=row.url):
+                        body = row.card.body
+                        self.assertGreaterEqual(body.height(), body.layout().totalHeightForWidth(body.width()))
+                buttons = page.card.body.findChildren(QPushButton)
+                self.assertGreaterEqual(len(buttons), 5)
+                for btn in buttons:
+                    with self.subTest(width=width, button=btn.text()):
+                        self.assertGreaterEqual(btn.width(), btn.sizeHint().width())
+
     def test_result_cards(self):
         """解析结果：视频、图文、直播、普通网页、带合集的、列表"""
         more = {'series': {**kit.VIDEO, 'id': 's', 'collection': kit.collection_info()},
@@ -1078,6 +1169,21 @@ class CardTest(kit.Smoke):
         with mock.patch.object(WIN.manager, 'cancel') as cancel:
             view.b2.click()
             cancel.assert_called_once_with(task)
+
+    def test_merge_shows_progress_and_time_left(self):
+        """合并、转换时：知道干到哪了就写百分比和大约还要多久，进度条照着走；不知道时还是「…」和来回走的进度条"""
+        task = kit.download(core.MERGING, stage='合并音视频')
+        WIN._go('tasks')
+        kit.spin(least=4)
+        view = WIN.task_views[task.id]
+        view.refresh(force=True)
+        self.assertEqual(view.status.text(), '合并音视频…')
+        task.post, task.post_eta = 0.43, 72
+        view.refresh(force=True)
+        self.assertEqual(view.status.text(), '合并音视频 43% · 还要约 1 分 12 秒')
+        task.status, task.post = core.RUNNING, 0.9          # 不在合并了：留下的数字不拿来用
+        view.refresh(force=True)
+        self.assertNotIn('还要约', view.status.text())
 
     def test_extract_audio_clip(self):
         from app import results_page
@@ -1296,6 +1402,17 @@ class CardTest(kit.Smoke):
 
 @needs('PySide6')
 class WindowTest(kit.Smoke):
+    def test_merge_count(self):
+        tasks = [types.SimpleNamespace(status=s, speed=0) for s in [core.RUNNING] * 3 + [core.MERGING]]
+        with mock.patch.object(WIN.manager, 'tasks', tasks), mock.patch.object(WIN, 'tray') as tray, \
+                mock.patch.object(WIN.nav_tasks, 'set_badge') as badge, mock.patch.object(WIN, 'isVisible', return_value=True):
+            WIN._refresh_status()
+            tip = tray.setToolTip.call_args.args[0]
+            self.assertIn('下载中 3 个', tip)
+            self.assertIn('处理中 1 个', tip)
+            self.assertIn('处理中 1 个', WIN.parse_status.text())
+            badge.assert_called_with('4')
+
     def test_look(self):
         """深浅色、纯黑、收起侧边栏、最小的窗口：每一页都画一遍"""
         kit.seed()

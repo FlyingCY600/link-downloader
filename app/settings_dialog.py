@@ -587,6 +587,9 @@ class SettingsPanel(ui.Overlay):
         self._section(lay, '网盘账号')
         self.pan_rows, self.pan_accounts = {}, {}       # 网盘 → 那一行的控件；网盘 → 引擎给的账号信息
         self.pan_busy = False                           # 正开着网盘的登录窗口
+        self._login_check = None
+        self._pan_list_seq = 0
+        self._pan_check_seq = 0
         for prov in pan.LOGIN_PROVIDERS:
             box = QHBoxLayout()
             box.setSpacing(6)
@@ -649,11 +652,18 @@ class SettingsPanel(ui.Overlay):
                 btns.addWidget(b)
                 desc = '未登录'
             self.site_rows[site.key] = self._row(box, site.name + (f'（{site.use}）' if site.use else ''), desc, btns, tip=False)
-        if st:
-            self._row(box, '登录检查', '打开这一页时，软件会带着保存的登录信息问一下每个网站认不认：写着「登录有效」就不用再登录。'
-                      '下面的网盘也一样', _btn('重新检查', self._recheck_logins))
-            if check and self.stack.currentWidget() is self.pages['network']:
-                self._check_sites()
+        # 网盘账号是异步读回的。只显隐这一行，不重画仍在检查的网站。
+        self._has_sites = bool(st)
+        self._login_check = _clear()
+        checks = QVBoxLayout(self._login_check)
+        checks.setContentsMargins(0, 0, 0, 0)
+        checks.setSpacing(0)
+        self._row(checks, '登录检查', '打开这一页时，软件会带着保存的登录信息问一下每个网站认不认：写着「登录有效」就不用再登录。'
+                  '下面的网盘也一样', _btn('重新检查', self._recheck_logins))
+        box.addWidget(self._login_check)
+        self._sync_login_check()
+        if st and check and self.stack.currentWidget() is self.pages['network']:
+            self._check_sites()
         self._fresh_section = False
         self.site_other.setEnabled(have)
         self.site_other_btn.setEnabled(have)
@@ -664,11 +674,17 @@ class SettingsPanel(ui.Overlay):
 
     CHECKING = '有登录信息，正在问网站认不认…'
 
+    def _sync_login_check(self):
+        if self._login_check is not None:
+            self._login_check.setVisible(self._has_sites or any(a.get('loggedIn') for a in self.pan_accounts.values()))
+
     def _check_sites(self, force=False):
         """在后台问每个登录过的网站：登录还有没有效（以前只要保存过就写「已登录」，早就失效了也看不出来）。10 分钟内问过的不再问"""
         from . import login_check, site_login
         from .core import login_saved
         keys = [k for k in site_login.status() if k in self.site_rows]
+        if not keys:
+            return
         if force:
             for key in keys:
                 self.site_rows[key].set_status(self.CHECKING)
@@ -682,7 +698,8 @@ class SettingsPanel(ui.Overlay):
         threading.Thread(target=work, daemon=True, name='login-check').start()
 
     def _recheck_logins(self):
-        self._check_sites(force=True)
+        if self._has_sites:
+            self._check_sites(force=True)
         self._check_pans(force=True)
 
     def _show_site(self, res):
@@ -736,6 +753,9 @@ class SettingsPanel(ui.Overlay):
 
     def refresh_pan_accounts(self):
         eng = self.win.pan
+        self._pan_list_seq += 1
+        seq = self._pan_list_seq
+        self._pan_check_seq += 1
         if not eng.alive:
             for desc, box in self.pan_rows.values():
                 _empty(box)
@@ -744,9 +764,11 @@ class SettingsPanel(ui.Overlay):
             return
 
         def done(res, err):
-            if err or not res or not shiboken6.isValid(self):
+            if err or not res or not shiboken6.isValid(self) or seq != self._pan_list_seq:
                 return
+            self._pan_check_seq += 1
             self.pan_accounts = {a.get('provider'): a for a in res}
+            self._sync_login_check()
             for a in res:
                 self._show_pan_account(a)
             if self.stack.currentWidget() is self.pages['network']:
@@ -794,20 +816,25 @@ class SettingsPanel(ui.Overlay):
     def _check_pans(self, force=False):
         """去问每个登录过的网盘：登录还有没有效（以前只看本机存没存，123云盘早就失效了也写着「已登录」）。
         10 分钟内问过的引擎不再问，直接给结果（上次说失效了的，隔半分钟就再问）。"""
-        if not self.win.pan.alive:
+        if not self.win.pan.alive or not self.pan_accounts:
             return
+        self._pan_check_seq += 1
+        seq = self._pan_check_seq
 
         def done(prov, res, err):
-            if not shiboken6.isValid(self):
+            if not shiboken6.isValid(self) or seq != self._pan_check_seq:
                 return
             was = self.pan_accounts.get(prov) or {}
-            if res:
-                self.pan_accounts[prov] = res
-                if was.get('expired') and not res.get('expired'):   # 原来以为失效了，其实是好的（网盘一时说错了）
-                    self.win.pan_recheck_cards(prov)
-            a = self.pan_accounts.get(prov) or {}
-            if a.get('loggedIn'):       # 问的时候退出了登录：那边已经重画过了
-                self._show_pan_account(a, offline=bool(err))
+            if not was.get('loggedIn'):
+                return
+            if err or not isinstance(res, dict) or res.get('provider') != prov or not res.get('loggedIn'):
+                self._show_pan_account(was, offline=True)
+                return
+            self.pan_accounts[prov] = res
+            if (bool(was.get('expired')) != bool(res.get('expired'))
+                    and (was.get('expired') or prov in ('baidu', 'quark', 'pikpak'))):
+                self.win.pan_recheck_cards(prov)
+            self._show_pan_account(res)
         for prov, a in list(self.pan_accounts.items()):
             if a.get('loggedIn') and prov in self.pan_rows:
                 self.win.pan.call('refreshAccount', {'provider': prov, 'force': force}, lambda r, e, p=prov: done(p, r, e))

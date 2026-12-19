@@ -69,7 +69,9 @@ func TestExpiredLogin(t *testing.T) {
 	bad("转存", err)
 	bad("查转存进度", r.waitSave(ctx, "OLD", "1"))
 	bad("删临时文件", r.trash(ctx, "OLD", nil))
-	bad("清理残留", r.Sweep(ctx, []json.RawMessage{}))
+	if err := r.Sweep(ctx, []json.RawMessage{}); err != nil {
+		t.Errorf("没有本任务回执，启动不应访问网盘：%v", err)
+	}
 	if _, err := NewLoginer(srv.Client()).Check(ctx, old); !errors.Is(err, account.ErrExpired) {
 		t.Errorf("检查登录：%v", err)
 	}

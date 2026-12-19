@@ -99,7 +99,7 @@ def no_link_reason(text):
 
 PLATFORM_NAMES = {
     'Youtube': 'YouTube', 'YoutubeTab': 'YouTube', 'BiliBili': 'B站', 'BilibiliBangumi': 'B站番剧',
-    'BiliBiliPlayer': 'B站', 'BilibiliSpaceVideo': 'B站', 'Twitter': 'X', 'TwitterBroadcast': 'X',
+    'BiliBiliPlayer': 'B站', 'BilibiliSpaceVideo': 'B站', 'BilibiliOpus': 'B站', 'BiliBiliDynamic': 'B站', 'Twitter': 'X', 'TwitterBroadcast': 'X',
     'TikTok': 'TikTok', 'TikTokPhoto': 'TikTok', 'DouyinShare': '抖音', 'DouyinMix': '抖音', 'Douyin': '抖音', 'KuaishouShare': '快手',
     'XiaoHongShuNote': '小红书', 'WeixinChannels': '视频号',
     'Instagram': 'Instagram', 'Weibo': '微博', 'WeiboVideo': '微博', 'XiaoHongShu': '小红书',

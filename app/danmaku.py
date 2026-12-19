@@ -248,11 +248,11 @@ def _has_cover(ffprobe, video):
         return False
 
 
-def burn(ffmpeg, video, ass_file, out_path, fps=60, duration=None, on_progress=None, should_stop=None):
-    """把 ASS 弹幕按 fps 帧率画进视频；被取消时抛 InterruptedError。"""
+def burn(ffmpeg, video, ass_file, out_path, fps=60, duration=None, on_progress=None, should_stop=None, *, original=None):
+    """把 ASS 弹幕按 fps 帧率画进视频。只允许覆盖签名和 original 相符的旧成品。取消时抛 InterruptedError。"""
     from .render_files import RenderFiles
     work = _work_dir(out_path)
-    files = RenderFiles(work, out_path)
+    files = RenderFiles(work, out_path, original)
     try:
         # ass 滤镜对路径里的盘符冒号、方括号等很敏感：复制成简单文件名，并在临时目录里运行
         shutil.copyfile(ass_file, files.reserve('dm.ass'))

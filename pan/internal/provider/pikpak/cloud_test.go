@@ -385,7 +385,7 @@ func (k *kept) source() taskSource {
 }
 
 func (c *cloud) task(file string) *kept {
-	raw, _ := json.Marshal(taskSource{Share: "VPshare", Pwd: pass, File: file, Name: file + ".mkv", Size: int64(len(c.blob))})
+	raw, _ := json.Marshal(taskSource{Share: "VPshare", Pwd: pass, File: file, Name: file + ".mkv", Size: int64(len(c.blob)), LocalID: "task-" + file})
 	return &kept{raw}
 }
 

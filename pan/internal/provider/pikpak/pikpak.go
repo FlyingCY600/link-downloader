@@ -2,6 +2,7 @@ package pikpak
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 
 	"pandl/internal/account"
 	"pandl/internal/engine"
+	"pandl/internal/provider/staging"
 	"pandl/internal/share"
 )
 
@@ -291,9 +293,16 @@ type taskSource struct {
 	Size  int64  `json:"size"`
 	Hash  string `json:"hash,omitempty"` // GCID
 
-	Temp  string `json:"temp,omitempty"`  // 转存到自己网盘后的文件 ID（下完放进回收站）
-	Task  string `json:"task,omitempty"`  // 还没等到结果的转存任务
-	Asked int64  `json:"asked,omitempty"` // 什么时候请求转存的（Unix 秒），还不知道结果时才有
+	Temp      string            `json:"temp,omitempty"`      // 转存到自己网盘后的文件 ID（下完放进回收站）
+	Task      string            `json:"task,omitempty"`      // 还没等到结果的转存任务
+	Asked     int64             `json:"asked,omitempty"`     // 什么时候请求转存的（Unix 秒），还不知道结果时才有
+	LocalID   string            `json:"localId,omitempty"`   // 区分同一分享文件的多次添加
+	Batch     map[string]string `json:"batch,omitempty"`     // 本次一起转存的其他文件 ID → 对应的本地任务
+	AwaitCopy bool              `json:"awaitCopy,omitempty"` // 清理时还在等同批转存的回执，不代表已有删除权限
+	TempOwner string            `json:"tempOwner,omitempty"`
+	TempDir   string            `json:"tempDir,omitempty"`
+	OriginDir string            `json:"originDir,omitempty"` // 接受转存请求时网盘给出的初始位置
+	Confirmed bool              `json:"confirmed,omitempty"` // 网盘直接返回的转存任务或副本，按时间、内容查回的不算
 }
 
 func (s *session) TaskSource(e share.Entry) (json.RawMessage, error) {
@@ -305,6 +314,7 @@ func (s *session) TaskSource(e share.Entry) (json.RawMessage, error) {
 	}
 	ts := taskSource{Share: s.id, Pwd: s.pwd, File: f.ID, Name: f.Name, Size: int64(f.Size), Hash: f.Hash}
 	if f.partial() {
+		ts.LocalID = rand.Text()
 		s.c.plan.add(ts)
 	}
 	return json.Marshal(ts)
@@ -350,13 +360,18 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 	if err := json.Unmarshal(raw, &ts); err != nil || ts.File == "" {
 		return nil, engine.Permanent(errors.New("任务数据损坏"))
 	}
+	ctx = r.c.pinUser(ctx)
+	if ts.TempOwner != "" && r.c.user(ctx) != "" && r.c.user(ctx) != ts.TempOwner {
+		return nil, engine.Permanent(staging.ErrAccountChanged)
+	}
+	r.c.plan.drop(ts)  // 已经轮到这个任务，后面的批次不再为它预存
 	if ts.Temp != "" { // 已经转存好了：接着下自己网盘里那一份
 		src, err := r.fromDrive(ctx, ts, ts.Temp, nil)
 		if !gone(err) {
 			return src, err
 		}
-		ts.Temp = "" // 那一份没了（比如你自己删了）：重新来
-		r.c.plan.forget(r.c.user(), ts)
+		ts.Temp, ts.TempDir, ts.Confirmed = "", "", false // 那一份没了（比如你自己删了）：重新来
+		r.c.plan.forget(ts)
 	}
 	if (ts.Task != "" || ts.Asked > 0) && r.c.loggedIn() { // 上次转存到一半
 		return r.viaDrive(ctx, ts)

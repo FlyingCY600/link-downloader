@@ -198,9 +198,13 @@ class TaskFiles:
             self._sealed.update((path, *companions))
 
     def check(self, path):
-        """外部程序交还的文件如果又被替换，不能移动、覆盖、删除或上传。"""
-        if self._active and (not self._files.get(path) or self._files[path] != signature(path) or not self._inside(path)):
+        """核对并返回本任务登记的文件签名。被替换的文件不能移动、覆盖、删除或上传。"""
+        if not self._active:
+            return None
+        stamp = self._files.get(path)
+        if not stamp or stamp != signature(path) or not self._inside(path):
             raise OSError('下载文件已变化，请重新下载')
+        return stamp
 
     def finished(self, path, *, changed=False):
         """只在下载器刚交还文件，或本程序确实生成了新文件时登记。"""

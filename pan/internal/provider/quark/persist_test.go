@@ -19,7 +19,7 @@ func TestTransferPersistsBeforeGettingDownloadURL(t *testing.T) {
 	original := f.srv.Config.Handler
 	var requests atomic.Int32
 	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/1/clouddrive/file/download" {
+		if r.URL.Path == "/1/clouddrive/file/download" && !isShareRequest(t, r) {
 			requests.Add(1)
 		}
 		original.ServeHTTP(w, r)

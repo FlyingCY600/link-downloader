@@ -2,7 +2,7 @@
 Copyright (C) 2026 MoyerZhang-Claude
 项目与已合并的 PanDL 引擎代码采用 GNU GPL 第 3 版。项目源码和构建脚本见 https://github.com/MoyerZhang-Claude/link-downloader ，请按实际安装的版本查找对应源码。第三方组件的版权和授权按各自声明保留。软件按原样提供，详见下列许可的担保条款。
 本清单依次列出项目、字体、Python 运行库、共用解析脚本和 Go 运行库与依赖。各端另外列出实际打入包内的模块和版本。在线更新或用户另装的组件不在这份随包清单中。各平台标志用于标识对应平台，商标归原权利人所有。
-Go 模块源码可按模块名和版本在 https://pkg.go.dev/ 查找，或用 go mod download 模块名@版本 下载。模块名和版本对应 pan/go.sum。MPL 2.0 涵盖的源文件继续按 MPL 2.0 提供，含 anacrolix/torrent，见 https://github.com/anacrolix/torrent/tree/v1.64.0 。
+Go 模块源码可按模块名和版本在 https://pkg.go.dev/ 查找，或用 go mod download 模块名@版本 下载。模块名和版本对应 pan/go.sum。MPL 2.0 涵盖的源文件继续按 MPL 2.0 提供，本项目没有修改这些文件。涉及 github.com/anacrolix 下的 dht、generics、log、multiless、sync、torrent、upnp 七个模块，版本见下方各自的许可标题，例如 https://github.com/anacrolix/torrent/tree/v1.64.0 。
 Python 组件的发布页为 https://pypi.org/project/组件名/版本/ 。各自随发行物提供的许可原文与附加声明列在下面或各端清单内。
 
 ━━ Link Downloader · GPL-3.0 ━━
@@ -1609,38 +1609,44 @@ terms specified in this license.
 
 SQLite · https://sqlite.org/copyright.html · SQLite 核心代码由作者置入公有领域。
 
-━━ 运行库上游声明 · libffi/libffi v3.4.4（精确内嵌修订待核对） ━━
+━━ CPython 3.13.16 · 原生组件及来源 ━━
 
-libffi - Copyright (c) 1996-2022  Anthony Green, Red Hat, Inc and others.
-See source files for details.
+随附的 Python 源码清单见 Misc/sbom.spdx.json。Windows 构建依赖另见 PCbuild/get_externals.bat，安卓另见 Android/android.py 与安卓组件清单。
+Windows 使用 SQLite 3.50.4、zlib 1.3.1，安卓使用 SQLite 3.53.4 并调用系统 libz。两端使用 Expat 2.8.5，声明见下方。bzip2 1.0.8 和 libffi 3.4.4 的声明见上方 Python 许可。
+_lzma 使用 XZ Utils 中的 liblzma。Windows 构建脚本指定 5.2.5，安卓指定 5.4.6。这两个版本的上游 COPYING 均将 liblzma 列为公有领域。
+https://github.com/tukaani-project/xz/blob/v5.2.5/COPYING
+https://github.com/tukaani-project/xz/blob/v5.4.6/COPYING
 
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-``Software''), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
+━━ Windows · mpdecimal 4.0.0 · COPYRIGHT.txt ━━
+https://raw.githubusercontent.com/python/cpython-source-deps/mpdecimal-4.0.0/COPYRIGHT.txt
 
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
+Copyright (c) 2008-2024 Stefan Krah. All rights reserved.
 
-THE SOFTWARE IS PROVIDED ``AS IS'', WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
-SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
 
-━━ 运行库上游声明 · libarchive/bzip2（精确内嵌修订待核对） ━━
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
 
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
 
---------------------------------------------------------------------------
+━━ 安卓 · mpdecimal 2.5.1 · CPython Modules/_decimal/libmpdec/mpdecimal.h ━━
 
-This program, "bzip2", the associated library "libbzip2", and all
-documentation, are copyright (C) 1996-2010 Julian R Seward.  All
-rights reserved.
+Copyright (c) 2008-2020 Stefan Krah. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions
@@ -1649,36 +1655,88 @@ are met:
 1. Redistributions of source code must retain the above copyright
    notice, this list of conditions and the following disclaimer.
 
-2. The origin of this software must not be misrepresented; you must
-   not claim that you wrote the original software.  If you use this
-   software in a product, an acknowledgment in the product
-   documentation would be appreciated but is not required.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
 
-3. Altered source versions must be plainly marked as such, and must
-   not be misrepresented as being the original software.
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
 
-4. The name of the author may not be used to endorse or promote
-   products derived from this software without specific prior written
-   permission.
+━━ mimalloc · CPython Include/internal/mimalloc 与 Objects/mimalloc ━━
+Copyright (c) 2018-2023, Microsoft Research, Daan Leijen
+CPython 内含适配版本。其头文件标记 MI_MALLOC_VERSION 212，上游许可见 https://raw.githubusercontent.com/microsoft/mimalloc/v2.1.2/LICENSE
 
-THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS
-OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
-DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
-GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
-WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+MIT License
 
-Julian Seward, jseward@acm.org
-bzip2/libbzip2 version 1.1.0 of 6 September 2010
+Copyright (c) 2018-2021 Microsoft Corporation, Daan Leijen
 
---------------------------------------------------------------------------
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-━━ 运行库上游声明 · libexpat/libexpat（精确内嵌修订待核对） ━━
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+━━ HACL* · CPython Modules/_hacl · Hacl_Hash_SHA2.c 等 ━━
+https://github.com/hacl-star/hacl-star/tree/bb3d0dc8d9d15a5cd51094d5b69e70aa09005ff0
+
+MIT License
+
+Copyright (c) 2016-2022 INRIA, CMU and Microsoft Corporation
+Copyright (c) 2022-2023 HACL* Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+━━ HACL* 所用的 krml 头文件 · Modules/_hacl/include/krml ━━
+
+Copyright (c) INRIA and Microsoft Corporation. All rights reserved.
+Licensed under the Apache 2.0 License.
+
+Apache License 2.0 全文见上方 OpenSSL 一节。
+
+━━ BLAKE2 · CPython Modules/_blake2/impl · libb2 0.98.1 ━━
+
+Written in 2012 by Samuel Neves <sneves@dei.uc.pt>
+CPython 模块由 Dmitry Chestnykh 编写，Christian Heimes 修改。源码附 CC0 声明。
+https://creativecommons.org/publicdomain/zero/1.0/
+
+━━ 运行库上游声明 · CPython 3.13.16 · Expat 2.8.5 · Modules/expat/COPYING ━━
 
 Copyright (c) 1998-2000 Thai Open Source Software Center Ltd and Clark Cooper
 Copyright (c) 2001-2025 Expat maintainers
@@ -1702,7 +1760,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-━━ 运行库上游声明 · madler/zlib v1.3.1（精确内嵌修订待核对） ━━
+━━ 运行库上游声明 · madler/zlib v1.3.1（Windows CPython） ━━
 
 Copyright notice:
 
@@ -1778,7 +1836,7 @@ Permission to use, copy, modify, and/or distribute this software for any purpose
 
 THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-━━ Go 1.27.0 · https://go.dev/dl/ · 开启 nowebtorrent,purego_utp ━━
+━━ Go 1.27.0 · https://go.dev/dl/ · 开启 nowebtorrent,purego_utp,nosqlite ━━
 
 Copyright 2009 The Go Authors.
 

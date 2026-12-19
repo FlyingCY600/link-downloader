@@ -220,7 +220,7 @@ def _playlist_result(raw_info, url, s, logger):
 def _video_result(info, url, s, logger, probe=True):
     """一个视频（已经 sanitize 过的 info）→ 交给界面的解析结果（dict），并记一条解析记录"""
     core = bridge._core
-    if info.get('is_live'):         # 手机上没有 ffmpeg：录下来的直播流转不成能放的文件
+    if info.get('is_live'):         # 手机上的 FFmpeg 不联网、只会换封装：直播录不了
         return {'error': '正在直播的在手机上录不了：等直播结束、有了回放再下载，或者用电脑版录（边播边录，存成 MP4）'}
     info, options = bridge._phone_options(info)
     if not bridge._show_hdr and not any(o.kind == 'video' for o in options) and core.hdr_only(info):
@@ -269,6 +269,7 @@ def _video_result(info, url, s, logger, probe=True):
         'images': [[it['i'], it['thumb'], it['live'], it['url']] for it in core.gallery_items(info)]
         if core.is_gallery(info) else [],
         'options': [{'choice': _choice(o), 'label': o.label, 'tag': o.tag, 'kind': o.kind, 'size': o.size, 'res': o.res,
+                     'preview': o.preview,
                      'streams': len(o.streams), 'direct': direct_media.candidate(info, o), 'save': bridge._GALLERY_SAVE.get(o.format, '')} for o in options],
     }
 

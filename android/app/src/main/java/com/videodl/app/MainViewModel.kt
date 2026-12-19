@@ -3,6 +3,7 @@ package com.videodl.app
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -10,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -17,6 +19,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -114,6 +117,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var wantCover by settingsModel::wantCover
         private set
+    var wantAudioOnly by settingsModel::wantAudioOnly
+        private set
     var wantDanmaku by settingsModel::wantDanmaku
     var danmakuFps by settingsModel::danmakuFps
         private set
@@ -168,6 +173,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val appVersion get() = settingsModel.appVersion
     fun toggleSubs(on: Boolean) = settingsModel.toggleSubs(on)
     fun toggleCover(on: Boolean) = settingsModel.toggleCover(on)
+    fun toggleAudioOnly(on: Boolean) = settingsModel.toggleAudioOnly(on)
     var saveLocation by settingsModel::saveLocation
     var saveTreeLabel by settingsModel::saveTreeLabel
     var saveHide by settingsModel::saveHide
@@ -270,6 +276,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     init {
         wantSubs = prefs.getBoolean("want_subs", true)
         wantCover = prefs.getBoolean("want_cover", false)
+        wantAudioOnly = prefs.getBoolean("audio_only", false)
         wantDanmaku = prefs.getBoolean("want_danmaku", false)
         danmakuFps = prefs.getInt("danmaku_fps", 60).let { if (it == 120) 120 else 60 }
         danmakuArea = prefs.getInt("danmaku_area", 75).let { if (it in DANMAKU_AREAS) it else 75 }
@@ -327,6 +334,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { PyBridge.setCodecPref(codecPref) }
             runCatching { PyBridge.setShowHdr(showHdr) }
             runCatching { PyBridge.setConnections(connections) }
+            DownloadRepo.restore()
             cloud.start()
             withContext(Dispatchers.Main) { ready = true }
             if (freshInstall && !prefs.getBoolean("tour_done", false)) withContext(Dispatchers.Main) { openTour() }
@@ -346,8 +354,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 用户点了暂停任务的「继续」：在移动数据下也照下 */
-    fun resumeTask(task: DownloadTask) = DownloadRepo.resume(task, byUser = true)
+    /** 恢复旧任务还要联网校验内容，继续遵循流量保护。 */
+    fun resumeTask(task: DownloadTask) = DownloadRepo.resume(task, byUser = task.parseKey.isNotEmpty())
+    fun restartTask(task: DownloadTask) = DownloadRepo.resume(task, restart = true)
+    fun pauseTask(task: DownloadTask) = DownloadRepo.pause(task)
+    fun pauseVideos() { tasks.toList().forEach { DownloadRepo.pause(it) } }
+    fun resumeVideos() {
+        // 批量继续不等于用户同意用流量。流量保护仍会在下载实际开始前逐条检查。
+        tasks.reversed().filter { it.canResume }.forEach { DownloadRepo.resume(it) }
+    }
 
     override fun onCleared() {
         episodeSheet = null
@@ -431,21 +446,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun openTorrentFile(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
-            val dir = java.io.File(app.cacheDir, "torrents").apply { mkdirs() }
+            val resolver = app.contentResolver
+            var size: Long? = null
             val name = runCatching {
-                app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                    if (it.moveToFirst()) it.getString(0) else null
+                if (uri.scheme == "file") {
+                    size = uri.path?.let { File(it).length() }
+                    return@runCatching uri.lastPathSegment
+                }
+                val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+                resolver.query(uri, columns, null, null, null)?.use {
+                    if (!it.moveToFirst()) return@use null
+                    val bytes = it.getColumnIndex(OpenableColumns.SIZE)
+                    if (bytes >= 0 && !it.isNull(bytes)) size = it.getLong(bytes)
+                    val title = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (title >= 0) it.getString(title) else null
                 }
             }.getOrNull()?.substringBeforeLast('.')?.let { Storage.safeName(it, 60) } ?: "torrent"
-            val file = java.io.File(dir, "$name-${System.currentTimeMillis() % 100000}.torrent")
-            val ok = runCatching {
-                app.contentResolver.openInputStream(uri)!!.use { input ->
-                    file.outputStream().use { out -> input.copyTo(out) }
+            try {
+                importTorrent(File(app.cacheDir, "torrents"), name, size, { resolver.openInputStream(uri)!! }, submit = ::submit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    toast(if (e is TorrentTooLarge) "种子文件不能超过 $TORRENT_LIMIT_MIB MiB" else "没能读取这个种子文件")
                 }
-                file.length() in 1..(32L shl 20)
-            }.getOrDefault(false)
-            withContext(Dispatchers.Main) {
-                if (ok) submit(file.path) else { file.delete(); toast("没能读取这个种子文件") }
             }
         }
     }
@@ -532,7 +556,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.Main) {
                 if (urls.isEmpty() && shares.isEmpty() && tgLinks.isEmpty()) {
                     toast(if (selected > 0) "选中 $selected 条，未能识别或解析，请检查链接和解析组件"
-                          else if (hasPan || hasTg) PanEngine.error.ifEmpty { "解析组件还没启动好，请稍后再试" } else noLink)
+                          else missingLinkMessage(hasPan || hasTg, PanEngine.alive, PanEngine.error, noLink))
                     return@withContext
                 }
                 homeRequest = true
@@ -606,7 +630,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         showBatch(batch) { it is VideoItem && it.url in asked }
-        val n = fresh.size + again.size
+        val n = submittedUrls(fresh, again.map { it.url })
         if (!quiet) toast(when {
             n == 0 -> "这些链接已经在列表里了"
             autoRes != null -> "已加入 $n 个视频，解析完自动下载"
@@ -744,7 +768,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         item.collection = collectionInfo(r)
 
-        item.selected = 0
+        item.selected = if (wantAudioOnly) pickAudio(item.options) else 0
         item.state = "ok"
         afterParseRecorded()        // 解析成功会记一条解析记录（Python 那边记的），刷新历史记录
         item.autoRes?.let { res ->
@@ -918,7 +942,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // 下载过：先问一下（图文只选了几张时不问：用户就是要补下这几张）
         val hit = if (item.pick != null && item.gallery.isNotEmpty()) null else item.history.firstOrNull { it.quality == tag }
         if (hit != null) { duplicate = item to hit; return }
-        startDownload(item)
+        if (!startDownload(item)) { toast("未重复添加，请查看下载列表"); return }
         toast(if (DownloadRepo.willBurn(item, item.selected)) "✓ 已加入下载，下载完会生成弹幕版，进度在通知栏"
               else "✓ 已加入下载，可以切到别的 App，进度在通知栏")
         maybeAskBattery()
@@ -927,7 +951,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 只下载 [from, to) 秒这一段 */
     fun downloadClip(item: VideoItem, from: Double, to: Double) {
         item.clip = from to to
-        DownloadRepo.enqueue(item, item.selected, from to to)
+        if (!DownloadRepo.enqueue(item, item.selected, from to to)) { toast("未重复添加，请查看下载列表"); return }
         toast("✓ 已加入下载：${Clip.clock(from)} ～ ${Clip.clock(to)}")
         maybeAskBattery()
     }
@@ -947,7 +971,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             when {
                 busy -> {}
                 item.history.any { it.quality == effectiveTag(item) } -> skipped++
-                else -> { startDownload(item); n++ }
+                else -> if (startDownload(item)) n++
             }
         }
         toast(when {
@@ -976,7 +1000,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             prefs.edit().putBoolean("sub_hint_shown", true).apply()
             task.subHint = true
         }
-        items.filter { it.videoKey == task.videoKey }.forEach { item ->
+        items.filter {
+            if (task.videoKey.isNotEmpty()) it.videoKey == task.videoKey
+            else task.source.isNotEmpty() && VideoJob.source(it.videoKey, task.option.choice) == task.source
+        }.forEach { item ->
             item.history = listOf(HistoryHit(q, uri, System.currentTimeMillis() / 1000.0)) + item.history.filter { it.quality != q }
         }
         loadHistory()

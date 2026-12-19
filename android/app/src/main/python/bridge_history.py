@@ -16,9 +16,14 @@ def history_add(key, index, uri, size, suffix='', outputs=''):
     meta = details.collect(info, options[index])
     if outputs:
         meta['outputs'] = json.loads(outputs)
-    bridge._history.add_record(video_key(info), v_title, bridge._core.platform_name(info), info.get('uploader') or '',
+    return bridge._history.add_record(video_key(info), v_title, bridge._core.platform_name(info), info.get('uploader') or '',
                         info.get('webpage_url') or '', options[index].tag + suffix, uri, int(size or 0), count=count,
                         meta=meta)
+
+
+def history_item(row_id):
+    row = bridge._history.record(int(row_id))
+    return json.dumps(row if row and row.get('kind') == 'video' else None, ensure_ascii=False)
 
 
 def output_identity(path):

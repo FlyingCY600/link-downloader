@@ -6,19 +6,34 @@ import androidx.compose.runtime.setValue
 import org.json.JSONObject
 
 /** 解析内核（yt-dlp）：version 正在用的版本；downloaded 已下载的新版本（重启 App 后生效）；active 这次用的是在线更新的版本 */
-data class CoreInfo(val version: String, val bundled: String, val downloaded: String, val active: Boolean)
+data class CoreInfo(val version: String, val bundled: String, val downloaded: String, val active: Boolean,
+                    val warning: String = "") {
+    val label get() = "yt-dlp $version" + if (active) "（已在线更新）" else ""
+    // 下载了新版本，或用户已要求下次启动时停用仍在运行的在线版。
+    val pending get() = if (downloaded.isNotEmpty()) downloaded != version else active
+}
 
 /** save：图文的存法（图片 + 视频 / 动态照片 / 只要图片），别的选项是空的 */
 data class QualityOpt(val label: String, val tag: String, val kind: String, val size: Long, val res: Int, val streams: Int,
-                      val save: String = "", val choice: String = "", val direct: Boolean = false) {
+                      val save: String = "", val choice: String = "", val direct: Boolean = false, val preview: Boolean = false) {
     /** 卡片上那一行窄，放不下全部：知道大小时不写码率（大小更要紧，展开的列表里都写着） */
     val short get() = if (size > 0) label.split(" · ").filterNot { it.endsWith("bps") }.joinToString(" · ") else label
+}
+
+/**
+ * 「仅音频」开着时默认选哪一个：合并视频用的那条音轨（普通音轨里音质最好的，标着「音频」）> 列出来的第一条音频。
+ * 没有单独音轨的视频，列表里是「提取 M4A」（先下视频再取出声音），也算。没有音频可选的（没声音的视频、动图、图文）不动。
+ */
+internal fun pickAudio(opts: List<QualityOpt>): Int {
+    if (opts.firstOrNull()?.kind in listOf("image", "gallery")) return 0
+    val audio = opts.withIndex().filter { it.value.kind == "audio" }
+    return (audio.firstOrNull { it.value.tag == "音频" } ?: audio.firstOrNull())?.index ?: 0
 }
 
 /** 0 = 最高；否则选不超过该清晰度里最高的一个 */
 internal fun pickByRes(opts: List<QualityOpt>, res: Int): Int {
     if (res <= 0 || opts.firstOrNull()?.kind == "image") return 0       // X 的动图：默认就是存成 GIF
-    val videos = opts.withIndex().filter { it.value.kind == "video" }
+    val videos = opts.withIndex().filter { it.value.kind == "video" && !it.value.preview }
     return videos.firstOrNull { it.value.res in 1..res }?.index ?: videos.lastOrNull()?.index ?: 0
 }
 

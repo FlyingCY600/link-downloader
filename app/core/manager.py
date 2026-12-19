@@ -8,7 +8,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from .. import danmaku, fastdl, fragfix, core
+from .. import danmaku, fastdl, ffprog, fragfix, core
 from ..config import ffmpeg_dir
 from .redaction import redact
 
@@ -62,6 +62,10 @@ class DownloadManager:
         self.tasks = []
         self._lock = threading.RLock()
         self._running = 0
+        self._slots = threading.Condition(self._lock)
+        self._local = set()       # 已让出下载名额，仍是活动任务
+        self._merging = set()     # 正在本地合并，另设上限
+        self._returning = {}      # 合并后需再联网，按顺序优先于新任务
 
     # 队列控制 ----------------------------------------------------------
     def add(self, task):
@@ -105,6 +109,7 @@ class DownloadManager:
                     self._transition(task, core.PAUSED)
                 elif task.status in (core.RUNNING, core.MERGING) and not task._stop:
                     self._transition(task, _stop='pause')
+            self._slots.notify_all()
 
     def resume(self, task):
         with self._lock:
@@ -122,6 +127,7 @@ class DownloadManager:
                 task._settled.clear()
             elif task.status in (core.RUNNING, core.MERGING):
                 self._transition(task, _stop='cancel')
+                self._slots.notify_all()
             else:
                 return
         if cleanup:
@@ -142,9 +148,12 @@ class DownloadManager:
         limit = self.get_settings().max_concurrent
         started = []
         with self._lock:
+            self._slots.notify_all()  # 设置里的并发数也可能刚发生变化
             while True:
+                # 最多多留一批在本地处理，不能因合并慢无限堆积线程和临时文件。
+                room = self._running + len(self._returning) < limit and self._running + len(self._local) < 2 * limit
                 # 录直播的马上开始、不占名额：等别的下完再录就错过了，而它一录可能好几个小时，别的也不能干等着
-                task = next((t for t in self.tasks if t.status == core.QUEUED and (t.live or self._running < limit)), None)
+                task = next((t for t in self.tasks if t.status == core.QUEUED and (t.live or room)), None)
                 if not task:
                     break
                 self._transition(task, core.RUNNING)
@@ -155,6 +164,58 @@ class DownloadManager:
         for task in started:
             self.on_update(task)
             threading.Thread(target=self._worker, args=(task,), daemon=True, name=f'dl-{task.id}').start()
+
+    def _local_merge(self, task):
+        # 只对单个普通视频的分离音视频流让位。单流 finished 和下载前的处理器都太早。
+        ids = [fid for fid, _ in task.option.streams]
+        if (not getattr(task, '_slot', False) or task.section or task.live or task.option.kind != 'video'
+                or 'entries' in task.video.info or len(ids) != 2 or task.option.format != f'{ids[0]}+{ids[1]}'
+                or ',' in task.option.format):
+            return
+        with self._slots:
+            task._slot = False
+            self._running -= 1
+            self._local.add(task)
+            wait = len(self._merging) >= self.get_settings().max_concurrent
+            if wait:
+                task.stage = '等待合并'
+            else:
+                self._merging.add(task)
+        if wait:
+            self.on_update(task)
+        self._schedule()
+        with self._slots:
+            if wait:
+                self._slots.wait_for(lambda: task._stop or len(self._merging) < self.get_settings().max_concurrent)
+                self._merging.add(task)
+            if task._stop:
+                raise core.yt().DownloadCancelled()
+            task.stage = '合并音视频'
+
+    def _network_again(self, task):
+        """合并后要取附件、探测或重试时，先腾出合并位置，再等下载名额，避免互相等。"""
+        if getattr(task, '_slot', None) is not False:  # 已有下载名额，或者是没有经过调度的独立附件任务
+            return True
+        with self._slots:
+            if task not in self._local:
+                return True
+            self._merging.discard(task)
+            self._returning[task] = None
+            task.stage = '等待下载'
+            self._slots.notify_all()
+        self.on_update(task)
+        with self._slots:
+            self._slots.wait_for(lambda: task._stop or (next(iter(self._returning)) is task
+                                 and self._running < self.get_settings().max_concurrent))
+            del self._returning[task]
+            self._slots.notify_all()
+            if task._stop:
+                return False
+            self._local.remove(task)
+            task._slot = True
+            self._running += 1
+            self._transition(task, core.RUNNING, stage='正在连接')
+            return True
 
     def _fail_task(self, task, *, error, error_raw, trace='', **changes):
         error, error_raw, trace = redact(error), redact(error_raw), redact(trace)
@@ -172,6 +233,11 @@ class DownloadManager:
         finally:
             with self._lock:
                 self._running -= task._slot
+                task._slot = False
+                self._local.discard(task)
+                self._merging.discard(task)
+                self._returning.pop(task, None)
+                self._slots.notify_all()
                 task._settled.set()
             try:
                 self.on_update(task)
@@ -198,6 +264,7 @@ class DownloadManager:
             'continuedl': True,
             'progress_hooks': [lambda d: self._on_progress(task, d)],
             'postprocessor_hooks': [lambda d: self._on_postprocess(task, d)],
+            'vd_post_progress': lambda d: self._on_post_progress(task, d),     # 合并、转换干到哪了，见 ffprog.py
             'merge_output_format': 'mp4',
             # 杜比视界的标记要加 -strict unofficial 才会写进 MP4；不加的话 ffmpeg 悄悄丢掉它，存下来只是普通 HDR
             'postprocessor_args': {k: ['-strict', 'unofficial'] for k in ('merger+ffmpeg_o', 'embedthumbnail+ffmpeg_o')},
@@ -205,6 +272,20 @@ class DownloadManager:
             'vd_cancel': lambda: bool(task._stop) and not task.live,
             'vd_frag': task._frag,                           # 分片下不下来时怎么办，见 fragfix.py
         })
+        if not (task.live or task.section):
+            info = task.video.info
+            selected = {fid for fid, _ in task.option.streams or () if fid}
+            # 清单不一定以 .m3u8 结尾。只认解析器给出的 HLS 地址，不碰普通直链、分片和密钥。
+            manifests = {f['url'] for f in info.get('formats') or [info]
+                         if f.get('url') and (f.get('protocol') or '').startswith('m3u8')
+                         and (not selected or f.get('format_id') in selected)}
+            if manifests:
+                def retry(n, total):
+                    task.retry, task.speed, task.eta = f'读取播放列表中断，正在重试（{n}/{total}）', 0, None
+                    self.on_update(task)
+                    return not self._wait(task, core._retry_sleep(n - 1))
+                opts.update(vd_manifests=manifests, vd_manifest_retry=retry)
+        ffprog.install()
         if task.overwrite:
             opts['overwrites'] = True
         if task.section:
@@ -362,6 +443,8 @@ class DownloadManager:
                 self.on_update(task)
         logger.on_retry = on_retry
         while True:
+            if not self._network_again(task):
+                break
             t0 = time.monotonic()
             staged = False
             task.filepath = task.burned_path = task.danmaku_xml = ''
@@ -446,6 +529,8 @@ class DownloadManager:
                     self._finish(task)
                     return
             if task._frag.offline and task._frag.reconnect and not task.live:
+                if not self._network_again(task):
+                    break
                 # 分片请求和之前成功的地址都没连上。等待原地址恢复，不推进缺片或重新解析计数。
                 task.retry, task.speed, task.eta = '网络没有反应，正在重新连接', 0, None
                 self.on_update(task)
@@ -472,7 +557,9 @@ class DownloadManager:
             if task.downloaded > mark:
                 idle = 0
             mark = task.downloaded
-            if (isinstance(error, y.DownloadError) or fastdl.PAGE_TEXT in text) and self._EXPIRED_RE.search(text) and info.get('webpage_url'):
+            expired = isinstance(error, fastdl.ChangedStream) or (
+                (isinstance(error, y.DownloadError) or fastdl.PAGE_TEXT in text) and self._EXPIRED_RE.search(text))
+            if expired and info.get('webpage_url'):
                 if _sniffed(info):
                     # 网页里找到的地址：webpage_url 是网页本身，拿它重新解析没有用，要回到网页重新找一次
                     # （只是某几片没有的话，先跳过它们试试：下面的 can_skip）
@@ -481,6 +568,8 @@ class DownloadManager:
                                          error_raw=text, speed=0, eta=None)
                         return
                 elif idle < self.REPARSE_IDLE and reparsed < self.REPARSE_MAX:
+                    if not self._network_again(task):
+                        break
                     idle += 1
                     reparsed += 1
                     self.log('warning', f'[任务{task.id}] 下载地址可能已过期，重新解析后接着下'
@@ -631,23 +720,60 @@ class DownloadManager:
         y = core.yt()
         url = old['webpage_url']
         settings = self.get_settings()
-        core.ensure_js_runtime(url, settings, None, self.log)
-        opts = core.base_options(settings, logger)
-        opts['writesubtitles'] = True      # 和解析时一样把字幕 / 弹幕列表也取回来（不会下载）
+        # 解析器可能卡在站点响应里。暂停后立即继续会清掉 task._stop，旧解析仍必须失效。
+        retired = threading.Event()
+
+        def stopped():
+            return retired.is_set() or bool(task._stop)
 
         def again(text):
-            task.retry = text
+            with self._lock:
+                if stopped():
+                    return False
+                task.retry = text
             self.on_update(task)
-            return not task._stop
-        new = y.YoutubeDL.sanitize_info(core.extract(opts, url, log=self.log, again=again), True)
+            return not stopped()
+
+        def extract():
+            if stopped():
+                raise fastdl.Cancelled()
+            core.ensure_js_runtime(url, settings, None, self.log)
+            # 不能沿用下载器的 on_retry，迟到的提示会改动下一次尝试的进度。
+            opts = core.base_options(settings, core._Logger(self.log, getattr(logger, 'prefix', '')))
+            opts.update(writesubtitles=True, vd_reparse_stop=stopped)
+            if stopped():
+                raise fastdl.Cancelled()
+            return core.extract(opts, url, log=self.log, again=again)
+
+        try:
+            result = fastdl.cancellable(extract, stopped)
+        finally:
+            retired.set()
+        if task._stop:
+            raise fastdl.Cancelled()
+        new = y.YoutubeDL.sanitize_info(result, True)
         if new.get('_type') == 'playlist' or not (new.get('formats') or new.get('url')):
             raise y.DownloadError(f'重新解析 {url} 没有拿到下载地址')
         expected = old.get('vd_source_id') or old.get('id')
-        if task.refresh_source and expected is not None and str(new.get('id')) != str(expected):
+        douyin = old.get('extractor_key') == 'DouyinShare'
+        if (task.refresh_source or douyin) and expected is not None and str(new.get('id')) != str(expected):
             raise y.DownloadError('重新解析得到的作品与原任务不同，已保留旧文件，请重新选择')
+        if douyin:
+            def streams(info):
+                return {f.get('format_id'): tuple(f.get(k) for k in ('width', 'height', 'vcodec', 'acodec', 'filesize'))
+                        for f in info.get('formats') or []}
+            before, after = streams(old), streams(new)
+            # 2.9.0 存下的失败任务没有画质记录（before 里查不到这一档）：只核对作品和格式编号，不然永远重试不了。
+            # 有记录的照旧逐项比对。
+            if new.get('extractor_key') != 'DouyinShare' or any(
+                    fid not in after or (fid in before and after[fid] != before[fid]) for fid, _ in task.option.streams):
+                raise y.DownloadError('这次没拿到原来的抖音画质，已保留进度，请稍后重试')
         new['vd_source_id'] = new.get('id')  # 文件名仍用原 ID，续传核对这次真正解析出的 ID
         new.update({k: old[k] for k in _IDENTITY_KEYS if k in old})
-        task.video.info = new
+        with self._lock:
+            if task._stop:
+                raise fastdl.Cancelled()
+            task.video.info = new
         return new
 
     @staticmethod
@@ -671,8 +797,11 @@ class DownloadManager:
                         if (f := task.files.output(path, kind))]
         self._transition(task, core.EXISTS if exists else core.DONE)
 
+    _EXTRA_IDLE = 30
+
     def _download_extras(self, task, logger):
         """字幕和弹幕单独下载：失败只记警告，不影响已经下好的视频。"""
+        from ..task_files import signature
         s = self.get_settings()
         info = task.video.info
         if task.option.kind == 'image' or not task.filepath:
@@ -682,36 +811,108 @@ class DownloadManager:
         want_dm = s.save_danmaku and task.save_danmaku and core.has_danmaku(info)
         if not (human or autos or want_dm):
             return
+        if not self._network_again(task):
+            raise core.yt().DownloadCancelled()
         self._transition(task, core.MERGING, stage='下载字幕/弹幕')
         self.on_update(task)
         base = os.path.splitext(task.filepath)[0]
+        if task.recovery:
+            # 等下载位时目录可能变化。拿到名额后先按语言跳过有冲突的附件。
+            def available(lang):
+                try:
+                    for path in glob.glob(glob.escape(f'{base}.{lang}.') + '*'):
+                        task.files.check(path)
+                    return True
+                except OSError:
+                    self.log('warning', f'[任务{task.id}] 附件位置已被占用，跳过这项附件')
+                    return False
+            human = [lang for lang in human if available(lang)]
+            autos = [lang for lang in autos if available(lang)]
+            want_dm = want_dm and available('danmaku')
+            if not (human or autos or want_dm):
+                return
+        last_data = time.monotonic()
+        partials = {}
+        langs = human + autos + (['danmaku'] if want_dm else [])
+        stems = {f'{base}.{lang}' for lang in langs}
+
+        def stop():
+            return bool(task._stop) or time.monotonic() - last_data >= self._EXTRA_IDLE
+
+        def progress(d):
+            nonlocal last_data
+            last_data = time.monotonic()
+            if not task.recovery:
+                return
+            path = d.get('tmpfilename')
+            if path and path.endswith('.part') and (stamp := signature(path)):
+                # 下载器在写入回调之后才刷新缓冲、关文件。只记首次所见的身份和最后写到的长度。
+                identity, _ = partials.get(path, (stamp[:2], None))
+                partials[path] = (identity, d.get('downloaded_bytes'))
+            # 后一条字幕超时可能拿不到整个结果。保留已经从本次 .part 改名的成品。
+            if (d.get('status') == 'finished' and (path := d.get('filename'))
+                    and os.path.splitext(path)[0] in stems):
+                identity, size = partials.get(path + '.part', (None, None))
+                if (stamp := signature(path)) and stamp[:2] == identity and stamp[2] == size:
+                    task.files.finished(path, changed=True)
+                    task.attachments[path] = 'subtitle'
+
         opts = core.base_options(s, logger)
         opts.update({
+            'vd_cancel_http': stop, 'socket_timeout': 10, 'retries': 1, 'fragment_retries': 1,
+            'progress_hooks': [progress],
             'skip_download': True, 'writesubtitles': True, 'writeautomaticsub': bool(autos),
-            'subtitleslangs': human + autos + (['danmaku'] if want_dm else []),
+            'subtitleslangs': langs,
             'subtitlesformat': 'srt/best', 'ignoreerrors': True, 'overwrites': True,
             'format': task.option.format,
             'outtmpl': {'default': base.replace('%', '%%') + '.%(ext)s'},
         })
+        source = None
         try:
             with core.new_ydl(opts) as ydl:
-                result = ydl.process_ie_result(copy.deepcopy(core.fix_hls_subs(ydl, info, human, task.option)), download=True) or {}
+                if task.recovery:
+                    # 拼清单或下载前一条字幕也可能耗时。yt-dlp 每条写入前会在这里删除已有文件。
+                    existing = ydl.existing_file
+
+                    def checked_existing(filepaths, **kwargs):
+                        task.files.check(task.filepath)
+                        paths = tuple(filepaths)
+                        for path in set(paths):
+                            if path and os.path.splitext(path)[0] in stems:
+                                for candidate in (path, path + '.part'):
+                                    if os.path.lexists(candidate):
+                                        task.files.check(candidate)
+                        return existing(paths, **kwargs)
+                    ydl.existing_file = checked_existing
+                source = core.fix_hls_subs(ydl, info, human, task.option)
+                result = ydl.process_ie_result(copy.deepcopy(source), download=True) or {}
                 for item in [result, *(result.get('requested_downloads') or [])]:
                     for lang, sub in (item.get('requested_subtitles') or {}).items():
                         if sub.get('filepath') and lang in opts['subtitleslangs']:
-                            task.files.finished(sub['filepath'], changed=True)
+                            task.files.finished(sub['filepath'], changed=sub['filepath'] not in task.attachments)
                             task.attachments[sub['filepath']] = 'subtitle'
         except Exception as e:  # noqa: BLE001
-            self.log('warning', f'[任务{task.id}] 字幕/弹幕下载失败：{e}')
+            if not task._stop:
+                reason = '等待超时' if stop() else str(e)
+                self.log('warning', f'[任务{task.id}] 字幕/弹幕下载失败：{reason}')
+        for path, (identity, size) in partials.items():
+            if (stamp := signature(path)) and stamp[:2] == identity and stamp[2] == size:
+                task.files.finished(path, changed=True)
+        self._claim_inline_subs(task, source, base, langs)
+        if task._stop:
+            raise core.yt().DownloadCancelled()
         got = [lang for lang in human + autos
-               if glob.glob(glob.escape(f'{base}.{lang}.') + '*')]
+               if any(p.startswith(f'{base}.{lang}.') for p in task.attachments)]
         if got:
             self.log('info', f'[任务{task.id}] 已保存字幕：' + '、'.join(core.sub_name(lang, lang in autos) for lang in got))
         xml = base + '.danmaku.xml'
-        if os.path.exists(xml):
+        if want_dm and os.path.exists(xml):
             fmt = next((f for f in info.get('formats') or [] if f.get('format_id') == task.option.streams[0][0]),
                        info) if task.option.streams else info
             try:
+                task.files.check(xml)
+                if task.recovery and os.path.lexists(base + '.danmaku.ass'):
+                    task.files.check(base + '.danmaku.ass')
                 n = danmaku.convert_file(xml, base + '.danmaku.ass', fmt.get('width'), fmt.get('height'),
                                          section=task.section, area=s.danmaku_area)
                 task.files.finished(base + '.danmaku.ass', changed=True)
@@ -725,6 +926,38 @@ class DownloadManager:
         if task.recovery:
             self._checkpoint(task, 'burn', subs=got, autos=autos)
         self._finish_extras(task, got, autos)
+
+    @staticmethod
+    def _claim_inline_subs(task, info, base, langs):
+        """正文就在解析结果里的字幕（B 站 CC/AI 字幕、自己拼好的 HLS 字幕）由 yt-dlp 直接写文件，不经过下载器，
+        没有进度回调。后面的附件被暂停、取消或超时打断时拿不到最终结果，这里按内容认领：
+        文件和这条字幕的正文一字不差，才算本任务写的。同名但内容不同的文件是别人放的，不登记、不交付、不删除。"""
+        from ..task_files import signature
+        info = info or {}
+        for lang in langs:
+            tracks = []
+            for kind in ('subtitles', 'automatic_captions'):
+                found = (info.get(kind) or {}).get(lang)
+                tracks += found if isinstance(found, list) else []
+            for sub in tracks:
+                data, ext = (sub.get('data'), sub.get('ext')) if isinstance(sub, dict) else (None, None)
+                path = f'{base}.{lang}.{ext}'
+                if not isinstance(data, str) or not isinstance(ext, str) or path in task.attachments:
+                    continue
+                try:
+                    raw = data.encode('utf-8')
+                    stamp = signature(path)
+                    if not stamp or stamp[2] != len(raw):
+                        continue
+                    with open(path, 'rb') as f:
+                        if f.read(len(raw) + 1) != raw:
+                            continue
+                    if signature(path) != stamp:
+                        continue
+                    task.files.finished(path, changed=True)
+                except (OSError, ValueError):
+                    continue
+                task.attachments[path] = 'subtitle'
 
     def _finish_extras(self, task, got, autos):
         # 弹幕和字幕已下载，暂停后只恢复本地处理，不重取或覆盖已保存的附件。
@@ -856,10 +1089,9 @@ class DownloadManager:
         t0 = time.monotonic()
         try:
             task.files.check(src)
-            if os.path.lexists(out):
-                task.files.check(out)
+            original = task.files.check(out) if os.path.lexists(out) else None
             w, h, size, task.note = gif.make(os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe'), src, out, task.option.limit,
-                                             should_stop=lambda: bool(task._stop))
+                                             should_stop=lambda: bool(task._stop), original=original)
         except InterruptedError:
             if task._stop == 'cancel':
                 task.files.check(src)
@@ -878,9 +1110,9 @@ class DownloadManager:
     def _burn_danmaku(self, task, base, s):
         """生成「弹幕版」：弹幕画进视频并升到 60/120 帧，VLC 等任何播放器里都和网页版一样顺滑。"""
         out = f'{base}{core.BURNED_MARK}.mp4'
-        if os.path.lexists(out):
+        original = task.files.check(out) if os.path.lexists(out) else None
+        if original and not task.overwrite and os.path.getmtime(out) >= os.path.getmtime(task.filepath):
             task.files.check(out)
-        if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(task.filepath) and not task.overwrite:
             task.burned_path = out
             task.extras.append('burned')
             return
@@ -913,7 +1145,7 @@ class DownloadManager:
             task.files.check(base + '.danmaku.ass')
             danmaku.burn(ff, task.filepath, base + '.danmaku.ass', out, fps=fps,
                          duration=dur, on_progress=progress,
-                         should_stop=lambda: bool(task._stop))
+                         should_stop=lambda: bool(task._stop), original=original)
             task.burned_path = out
             task.files.finished(out, changed=True)
             task.extras.append('burned')
@@ -1051,12 +1283,35 @@ class DownloadManager:
         if pp in self._PRE_DL_PPS:
             return
         if d.get('status') == 'started':
+            task.post, task.post_eta, task._post = None, None, (ffprog.Eta(), None)
             self._transition(task, core.MERGING, stage=self._PP_NAMES.get(pp, '处理中'), speed=0, eta=None)
+            if pp == 'Merger':
+                self._local_merge(task)
             self.on_update(task)
         elif d.get('status') == 'finished':
+            with self._lock:
+                task.post, task.post_eta, task._post = None, None, None       # 后面的弹幕版、放字幕有自己的进度
             path = (d.get('info_dict') or {}).get('filepath')
             if path:
                 task.filepath = path
+
+    def _on_post_progress(self, task, d):
+        """ffmpeg 正在合并、转换（ffprog.py 的线程每 0.3 秒报一次）→ 卡片上的百分比和「还要约几秒」。数字变了才动界面"""
+        if task.status != core.MERGING or task._post is None:
+            return
+        meter, shown = task._post
+        a, b = task.section or (0, 0)
+        seconds = (b - a) if task.section else task.video.info.get('duration')
+        f = ffprog.fraction(d['steps'], seconds, d['size'] if d['pp'] in ffprog.COPY else 0)
+        left = meter.update(f * (1 - ffprog.TAIL if d['tail'] else 1))
+        now = (int(meter.fraction * 100), left)
+        if now != shown and meter.fraction > 0:
+            with self._lock:
+                if task._post is None or task._post[0] is not meter:      # 这一步刚好做完了：别把旧数字写回去
+                    return
+                task._post = (meter, now)
+                task.post, task.post_eta = meter.fraction, left
+            self.on_update(task)
 
     @staticmethod
     def _cleanup_partial(task):

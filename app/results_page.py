@@ -921,11 +921,9 @@ class ResultsPage:
                     if lab is not err:
                         col.addWidget(lab)
             col.addStretch(1)
-            act = QHBoxLayout()
-            act.setSpacing(6)
+            act = ui.TagFlow(right_from=1 if why.help else 0)
             if why.help:
                 act.addWidget(button('看详细步骤', lambda: self._show_help(why.help), 'link', icon='help'))
-            act.addStretch(1)
             act.addWidget(button('移除', lambda: self._remove_result(token), 'ghost'))
             if not why.dead:
                 act.addWidget(button('重试', lambda: self._start_parse(token), icon='refresh'))
@@ -1126,7 +1124,7 @@ class ResultsPage:
             if idx is None:
                 idx = next((i for i, o in enumerate(opts) if o.kind == 'audio'), 0)
         elif isinstance(preset, int):
-            videos = [(i, o) for i, o in enumerate(opts) if o.kind == 'video']
+            videos = [(i, o) for i, o in enumerate(opts) if o.kind == 'video' and not o.preview]
             fit = [(i, o) for i, o in videos if o.res and o.res <= preset]
             if fit:
                 idx = fit[0][0]

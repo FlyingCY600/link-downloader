@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 from . import browser
+from .fragfix import private_key
 
 _HLS_MIME = {'application/vnd.apple.mpegurl', 'application/x-mpegurl', 'audio/mpegurl', 'audio/x-mpegurl',
              'application/mpegurl'}
@@ -132,9 +133,18 @@ def _addr(url):
     return f'{u.hostname}{u.path}' + ('?' + variant if variant else '')
 
 
+def whole_page(page, opened):
+    """浏览器、服务器报回来的网页地址不带 # 后面那一截；单页应用的网站（#/play?id=…）靠这一截区分是哪个视频。
+    报回来的就是我们打开的那一页时，用原来完整的地址：以后回到网页重新找（地址过期、从历史记录重新解析）才不会落到首页"""
+    if page and '#' not in page and '#' in (opened or '') and page == opened.split('#')[0]:
+        return opened
+    return page
+
+
 def parse_m3u8(text, base):
     """→ {'master': bool, 'variants': [(高度, 绝对地址)], 'duration': 秒, 'live': bool, 'protected': bool}"""
-    out = {'master': False, 'variants': [], 'duration': 0.0, 'live': False, 'protected': bool(_DRM_KEY.search(text))}
+    out = {'master': False, 'variants': [], 'duration': 0.0, 'live': False,
+           'protected': bool(_DRM_KEY.search(text)) or private_key(text)}
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     for i, line in enumerate(lines):
         if line.startswith('#EXT-X-STREAM-INF'):
@@ -399,7 +409,8 @@ class Sniffer:
             elif (hdrs.get('content-length') or '').isdigit():
                 size = int(hdrs['content-length'])
             root = self._root.get(session, session)
-            res = Resource(key, kind, url, label, page_url=req.get('doc') or self._page_url.get(root) or self.url,
+            res = Resource(key, kind, url, label,
+                           page_url=whole_page(req.get('doc') or self._page_url.get(root), self.url) or self.url,
                            page_title=self.title,
                            headers=dict(req.get('headers') or {}), mime=mime, size=size if kind == 'file' else 0,
                            small=bool(_PREVIEW.search(u.path)) or kind == 'file' and 0 < size < SMALL, ts=time.time(),

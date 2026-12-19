@@ -22,10 +22,11 @@ def work_dir(dst, prefix):
 class RenderFiles:
     """只操作自己新建的文件。转码会改变长度，用文件编号识别临时输出。"""
 
-    def __init__(self, folder, dst):
+    def __init__(self, folder, dst, original=None):
         self.folder, self.dst = folder, dst
         self.directory = signature(folder, True)
-        self.original = signature(dst)
+        # 只认任务开始转码前核对过的旧成品。读视频参数、建工作目录期间也可能有人放进同名文件。
+        self.original = original
         self.owned = {}
 
     def reserve(self, name):

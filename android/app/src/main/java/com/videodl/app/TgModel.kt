@@ -84,6 +84,7 @@ class TgShare(val seq: Long, val link: JSONObject, override val batch: Int) : Re
     var req = 0L
     var filter by mutableStateOf("")
     var adding by mutableStateOf(false)
+    var repeatBatch by mutableStateOf("")
     val batchIds = mutableStateListOf<Long>()
     var saveDir = ""
     val key get() = TgModel.linkKey(link)
@@ -156,6 +157,8 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
 
     companion object {
         private const val HOST = "(?:https?://)?(?:www\\.)?(?:t|telegram)\\.(?:me|dog)/"
+        private val TG_HOST = Regex("^$HOST", RegexOption.IGNORE_CASE)
+        private val TG_POST = Regex("[?&]post=(\\d+)(?:&|$)")
         private const val RESERVED = "addstickers|addemoji|addtheme|addlist|share|proxy|socks|login|iv|setlanguage|bg|" +
             "confirmphone|invoice|m|boost|giftcode|contact|nft|auth|web|k|a|z|dl|apps|blog|faq|privacy|tos|api|addstickerset|stickers|emoji"
         private val TG_URL = Regex("^$HOST(?!(?:$RESERVED)(?:[/?#]|$))[A-Za-z0-9_+]", RegexOption.IGNORE_CASE)
@@ -173,9 +176,33 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
                 l.optBoolean("saved") || l.optString("url") == SAVED_URL -> "saved"
                 l.optString("username").isNotEmpty() -> "u:" + l.optString("username").lowercase()
                 l.optLong("channel") != 0L -> "c:" + l.optLong("channel")
-                else -> "i:" + l.optString("invite").ifEmpty { l.optString("url") }
+                l.optString("invite").isNotEmpty() -> "i:" + l.optString("invite")
+                else -> return pendingKey(l.optString("url"))
             }
             return "$base/${l.optInt("post")}"
+        }
+
+        // 引擎启动前只有原网址。按引擎的频道、邀请和消息号分卡，重贴时能找到已有卡片。
+        private fun pendingKey(url: String): String {
+            val raw = url.trim()
+            val fallback = "url:$raw"
+            if (!TG_URL.containsMatchIn(raw)) return fallback
+            val path = raw.substringBefore('#').substringBefore('?').replaceFirst(TG_HOST, "")
+            val parts = path.split('/').filter { it.isNotEmpty() }.toMutableList()
+            if (parts.size > 1 && parts.first().equals("s", true)) parts.removeAt(0)
+            val first = parts.firstOrNull() ?: return fallback
+            if (first.startsWith('+')) return "i:${first.trimStart('+')}/0"
+            if (first.equals("joinchat", true)) return parts.getOrNull(1)?.let { "i:$it/0" } ?: fallback
+            val privateChannel = first.equals("c", true)
+            val base = if (privateChannel) {
+                val channel = parts.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0 } ?: return fallback
+                "c:$channel"
+            } else "u:${first.lowercase()}"
+            // 话题链接可能有两段数字，最后一个才是消息号。
+            val post = parts.drop(if (privateChannel) 2 else 1).asReversed().firstNotNullOfOrNull {
+                it.toIntOrNull()?.takeIf { n -> n > 0 }
+            } ?: if (privateChannel) 0 else TG_POST.find(raw.substringBefore('#'))?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            return "$base/$post"
         }
 
         fun safeDirName(name: String): String {
@@ -233,6 +260,7 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
     }
 
     fun open(s: TgShare) {
+        s.repeatBatch = ""
         PanEngine.retryIfNeeded()
         close(s)
         s.state = "opening"
@@ -386,8 +414,9 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
     }
 
     // ---- 下载
-    fun download(s: TgShare) {
+    fun download(s: TgShare, repeat: String = "") {
         if (s.adding || s.state != "list") return
+        s.repeatBatch = ""
         val picked = s.picked()
         if (picked.isEmpty()) { vm.toast("还没有勾选要下载的文件"); return }
         val dir = File(s.saveDir.ifEmpty { File(root(), safeDirName(s.title)).path })
@@ -401,15 +430,17 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
         val ids = picked.map { it.id }
         val addedBatch = (app as LinkApplication).transfers.Addition(TG_PROVIDER, title, s.url, dir.path, owner)
         s.req = PanEngine.call("tgDownload", JSONObject().put("sessionId", s.session).put("ids", JSONArray(ids))
-            .put("saveDir", dir.path), save = addedBatch::save) { r, e ->
+            .put("saveDir", dir.path).put("repeatBatch", repeat), save = addedBatch::save) { r, e ->
             s.req = 0
             s.adding = false
             if (e.isNotEmpty()) {
                 if (e.expired) { vm.toast("打开太久了，已重新打开，请重新勾选后再点下载"); open(s) }
-                else vm.toast("添加失败：$e")
+                else vm.toast("未能确认添加：$e")
                 return@call
             }
             val res = r as? JSONObject ?: return@call
+            s.repeatBatch = res.optString("duplicate")
+            if (s.repeatBatch.isNotEmpty()) return@call
             val added = res.optJSONArray("added") ?: JSONArray()
             val errors = res.optJSONArray("errors")?.length() ?: 0
             if (added.length() == 0) {
@@ -417,7 +448,7 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
                 return@call
             }
             val b = addedBatch.batch ?: return@call
-            s.batchIds.add(b.id)
+            if (b.id !in s.batchIds) s.batchIds.add(b.id)
             picked.forEach { it.checked = false; it.state = TaskStatus.QUEUED }
             vm.toast("✓ 已开始下载 ${b.taskIds.size} 个文件，进度在通知栏" + if (errors > 0) "（$errors 个没加进去）" else "")
             vm.maybeAskBattery()

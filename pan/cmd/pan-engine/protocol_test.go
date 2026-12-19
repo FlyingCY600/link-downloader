@@ -47,7 +47,7 @@ func TestProtocol(t *testing.T) {
 		"downloadNote": new(string), "stageNote": &core.StageNote{},
 		"accounts": &[]core.AccountView{}, "startQR": &core.QRView{}, "pollQR": &core.QRPoll{},
 		"loginToken": &core.AccountView{}, "refreshAccount": &core.AccountView{},
-		"listTasks": &[]queue.TaskView{}, "retryFailed": new(int), "getSettings": &config.Settings{},
+		"listTasks": &[]queue.TaskView{}, "removeMany": &queue.RemovalReport{}, "retryFailed": new(int), "getSettings": &config.Settings{},
 		"saveSettings": &config.Settings{}, "pendingCaptchas": &[]core.CaptchaView{},
 		"tgStatus": &telegram.Status{}, "tgSetApi": &telegram.Status{}, "tgDetect": &[]telegram.Link{},
 		"tgDialogs": &[]telegram.Dialog{}, "tgOpen": &telegram.OpenResult{}, "tgScan": &telegram.ScanResult{},
@@ -112,6 +112,14 @@ func TestProtocol(t *testing.T) {
 		"fatal": new(string), "captcha": nil,
 	}
 	for _, e := range spec.Events {
+		if e.Event == "ready" {
+			var data struct {
+				Cleanup queue.CleanupCounts `json:"cleanup"`
+			}
+			if json.Unmarshal(e.Data, &data) != nil || data.Cleanup.Pending != 1 || data.Cleanup.Retained != 2 {
+				t.Error("两端的 ready 样例必须区分待重试和已保留的转存任务")
+			}
+		}
 		obj, ok := types[e.Event]
 		if !ok {
 			t.Fatal(e.Event)

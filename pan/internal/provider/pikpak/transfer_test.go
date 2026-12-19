@@ -14,6 +14,7 @@ import (
 
 	"pandl/internal/account"
 	"pandl/internal/engine"
+	"pandl/internal/provider/staging"
 	"pandl/internal/share"
 )
 
@@ -72,7 +73,7 @@ func TestTransferTogether(t *testing.T) {
 	one := int64(len(c.blob))
 	want := func(share string, ids ...string) {
 		for _, id := range ids {
-			c.p.c.plan.add(taskSource{Share: share, Pwd: pass, File: id, Size: one})
+			c.p.c.plan.add(taskSource{Share: share, Pwd: pass, File: id, Size: one, LocalID: "task-" + id})
 		}
 	}
 	want("VPshare", "cut", "cut2", "cut3", "cut4")
@@ -133,7 +134,9 @@ func TestTransferTogether(t *testing.T) {
 func TestTransferTogetherRefused(t *testing.T) {
 	c := newCloud(t, true)
 	r := c.p.Resolver()
-	want := func(id string) { c.p.c.plan.add(taskSource{Share: "VPshare", Pwd: pass, File: id, Size: 1}) }
+	want := func(id string) {
+		c.p.c.plan.add(taskSource{Share: "VPshare", Pwd: pass, File: id, Size: 1, LocalID: "task-" + id})
+	}
 	want("cut")
 	want("cut2")
 	c.deny = func(ids []string) (int, string) {
@@ -179,14 +182,19 @@ func TestTransferLostAnswer(t *testing.T) {
 			t.Fatalf("要记下请求过转存：%+v %v", ts, c.restores)
 		}
 		if what == "删除任务" {
-			if err := r.Finish(context.Background(), k.raw); err != nil || !slices.Equal(c.trashed, []string{"copy1-cut"}) {
-				t.Fatalf("删任务时要清理已经存好的那一份：%v %v", err, c.trashed)
+			_ = r.Finish(context.Background(), k.raw)
+			if len(c.trashed) != 0 || c.files["copy1-cut"]["parent_id"] != "default" {
+				t.Fatalf("仅凭时间和相同源文件不能移动或清理：%v", c.trashed)
 			}
 			continue
 		}
 		c.resolve(c.p.Resolver(), k)
 		if len(c.restores) != 1 || k.source().Temp != "copy1-cut" {
 			t.Fatalf("应该接着用已经存好的那一份：%v %+v", c.restores, k.source())
+		}
+		_ = r.Finish(context.Background(), k.raw)
+		if len(c.trashed) != 0 || c.files["copy1-cut"]["parent_id"] != "default" {
+			t.Error("断网后找回的文件只能只读复用")
 		}
 	}
 }
@@ -312,7 +320,7 @@ func TestTransferNeedsLogin(t *testing.T) {
 	}
 }
 
-// 清理残留：放了很久、没有任务要用的才清理
+// 共享临时目录的旧文件、其他设备的副本都不能仅凭时间和本机无引用清理。
 func TestSweep(t *testing.T) {
 	c := newCloud(t, true)
 	r := c.p.Resolver()
@@ -332,8 +340,217 @@ func TestSweep(t *testing.T) {
 	ref := func(ts taskSource) json.RawMessage { raw, _ := json.Marshal(ts); return raw }
 	err := r.Sweep(ctx, []json.RawMessage{ref(taskSource{Temp: "held"}), ref(taskSource{Share: "S", File: "from-waiting"}), []byte("坏的")})
 	slices.Sort(c.trashed)
-	if err != nil || !slices.Equal(c.trashed, []string{"stale1", "stale2", "stale3"}) {
+	if err != nil || len(c.trashed) != 0 {
 		t.Fatalf("清理了：%v %v", c.trashed, err)
+	}
+}
+
+func TestFinishRequiresTransferOwnership(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"同分享", "仅内容相同", "换账号", "用户移出临时目录", "旧任务"} {
+		t.Run(mode, func(t *testing.T) {
+			c := newCloud(t, true)
+			r := c.p.Resolver()
+			k := c.task("cut")
+			if mode == "同分享" || mode == "仅内容相同" {
+				c.folder("dir", "", tempDirName)
+				c.put("other", "dir", "其他设备", time.Now(), map[string]any{"original_share_id": "VPshare", "original_file_id": "cut"})
+				if mode == "仅内容相同" {
+					c.files["other"]["params"] = nil
+					source := k.source()
+					source.Hash = c.hash
+					k.raw, _ = json.Marshal(source)
+				}
+				c.resolve(r, k)
+				if k.source().Temp != "other" {
+					t.Fatal("应能只读复用同内容副本")
+				}
+			} else if mode == "旧任务" {
+				c.folder("dir", "", tempDirName)
+				c.put("other", "dir", "其他设备", time.Now(), nil)
+				source := k.source()
+				source.Temp = "other"
+				k.raw, _ = json.Marshal(source)
+			} else {
+				c.resolve(r, k)
+				if mode == "换账号" {
+					acc, _ := c.store.Get(share.PikPak)
+					c.store.SetExpired(acc)
+					if err := r.Finish(ctx, k.raw); err == nil || len(c.trashed) != 0 {
+						t.Error("已失效的登录不应发起清理")
+					}
+					acc.UID = "another"
+					_ = c.store.Put(acc)
+				} else {
+					c.files[k.source().Temp]["parent_id"] = "private"
+				}
+			}
+			_ = r.Finish(ctx, k.raw)
+			if len(c.trashed) != 0 {
+				t.Fatalf("不应清理：%v", c.trashed)
+			}
+		})
+	}
+}
+
+func TestFinishNeverTakesAnotherTaskReceipt(t *testing.T) {
+	c := newCloud(t, true)
+	r := c.p.Resolver()
+	k := c.task("cut")
+	c.resolve(r, k)
+	other := c.task("cut")
+	_ = r.Finish(context.Background(), other.raw)
+	if len(c.trashed) != 0 {
+		t.Fatalf("同一个分享的另一任务不能认领正在下载的副本：%v", c.trashed)
+	}
+}
+
+func TestInterruptedTransferOnlyMovesRequestedFiles(t *testing.T) {
+	c := newCloud(t, true)
+	c.slow = 1 << 30
+	r := c.p.Resolver()
+	k := c.task("cut")
+	ctx, cancel := context.WithTimeout(k.ctx(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := r.Resolve(ctx, k.raw, false); !errors.Is(err, context.DeadlineExceeded) || k.source().Task == "" {
+		t.Fatalf("未记录转存任务：%v", err)
+	}
+	c.mu.Lock()
+	c.slow = 0
+	c.put("other", "private", "其他设备", time.Now(), nil)
+	c.files["copy1-cut"]["parent_id"] = "private"
+	c.tasks[0]["params"] = map[string]any{"trace_file_ids": map[string]string{"cut": "copy1-cut", "extra": "other"}}
+	c.mu.Unlock()
+	c.resolve(r, k)
+	if c.files["other"]["parent_id"] != "private" {
+		t.Error("移动了本次没有请求转存的其他文件")
+	}
+	if c.files["copy1-cut"]["parent_id"] != "private" {
+		t.Error("重试时挪回了用户移出的副本")
+	}
+}
+
+func TestCancelledTransferNeverMovesUserFile(t *testing.T) {
+	c := newCloud(t, true)
+	c.slow = 1 << 30
+	r := c.p.Resolver()
+	k := c.task("cut")
+	ctx, cancel := context.WithTimeout(k.ctx(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := r.Resolve(ctx, k.raw, false); !errors.Is(err, context.DeadlineExceeded) || k.source().Task == "" {
+		t.Fatalf("未记录转存任务：%v", err)
+	}
+	c.mu.Lock()
+	c.slow = 0
+	c.files["copy1-cut"]["parent_id"] = "private"
+	c.mu.Unlock()
+	_ = r.Finish(context.Background(), k.raw)
+	if c.files["copy1-cut"]["parent_id"] != "private" || len(c.trashed) != 0 {
+		t.Error("取消等待中的转存不应挪回或删除用户移出的文件")
+	}
+}
+
+func TestCleanupPersistsEarlyReceipt(t *testing.T) {
+	c := newCloud(t, true)
+	r := c.p.Resolver()
+	k := c.task("cut2")
+	c.p.c.plan.add(k.source())
+	c.resolve(r, c.task("cut"))
+	hosts := driveHosts
+	driveHosts = []string{"http://127.0.0.1:1"}
+	err := r.Finish(k.ctx(), k.raw)
+	driveHosts = hosts
+	if err == nil || k.source().Temp != "copy1-cut2" {
+		t.Fatalf("批量转存的回执应在尝试清理前保存：%v %v", k.source().Temp, err)
+	}
+	again := New(&http.Client{}, c.store).Resolver()
+	if err := again.Finish(context.Background(), k.raw); err != nil || !slices.Equal(c.trashed, []string{"copy1-cut2"}) {
+		t.Fatalf("重启后应只清理对应的副本：%v %v", c.trashed, err)
+	}
+}
+
+func TestRemoveWhileBatchWaitingForReceipt(t *testing.T) {
+	for _, mode := range []string{"retry", "restart", "moved"} {
+		t.Run(mode, func(t *testing.T) {
+			c := newCloud(t, true)
+			r := c.p.Resolver()
+			a, b := c.task("cut"), c.task("cut2")
+			c.p.c.plan.add(b.source())
+			c.put("personal", "default", "cut2(1).mkv", time.Now(), nil)
+			var removed bool
+			var first error
+			ctx := engine.WithSourcePersister(context.Background(), func(raw json.RawMessage) error {
+				a.raw = raw
+				// 网盘已接收两项转存，尚未返回各副本 ID，此时移除排队项。
+				if !removed && a.source().Task != "" {
+					removed = true
+					first = r.Finish(b.ctx(), b.raw)
+				}
+				return nil
+			})
+			if _, err := r.Resolve(ctx, a.raw, false); err != nil {
+				t.Fatal(err)
+			}
+			if !removed || fmt.Sprint(c.restores) != "[[cut cut2]]" || len(c.trashed) != 0 {
+				t.Fatalf("未命中等待回执的阶段：%v %v %v", removed, c.restores, c.trashed)
+			}
+			if first == nil || errors.Is(first, staging.ErrRetained) {
+				t.Fatalf("转存还未结束，不能提前结束清理：%v", first)
+			}
+			switch mode {
+			case "restart":
+				r = New(&http.Client{}, c.store).Resolver() // 内存里的批量回执已丢失
+			case "moved":
+				c.files["copy1-cut2"]["parent_id"] = "private"
+			}
+			err := r.Finish(b.ctx(), b.raw)
+			if mode == "retry" {
+				if err != nil || !slices.Equal(c.trashed, []string{"copy1-cut2"}) {
+					t.Fatalf("重试只应回收被移除项的临时副本：%v %v", err, c.trashed)
+				}
+			} else if !errors.Is(err, staging.ErrRetained) || len(c.trashed) != 0 {
+				t.Fatalf("无法证明归属应明确保留：%v %v", err, c.trashed)
+			}
+			if c.files["personal"]["parent_id"] != "default" || c.files["copy1-cut"]["trashed"] != false {
+				t.Fatal("影响了用户原件或同批的其他任务")
+			}
+		})
+	}
+}
+
+func TestRemoveAfterBatchInterruptedWithoutReceipt(t *testing.T) {
+	c := newCloud(t, true)
+	r := c.p.Resolver()
+	a, b := c.task("cut"), c.task("cut2")
+	c.p.c.plan.add(b.source())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = engine.WithSourcePersister(ctx, func(raw json.RawMessage) error {
+		a.raw = raw
+		if a.source().Task != "" {
+			cancel() // 第一项暂停，网盘已接受批次，尚未拿到副本 ID
+		}
+		return nil
+	})
+	if _, err := r.Resolve(ctx, a.raw, false); err == nil || a.source().Task == "" {
+		t.Fatalf("未命中等待转存回执的阶段：%v", err)
+	}
+	if err := r.Finish(b.ctx(), b.raw); !errors.Is(err, staging.ErrRetained) || len(c.trashed) != 0 {
+		t.Fatalf("批次中断且没有回执应明确保留：%v %v", err, c.trashed)
+	}
+}
+
+func TestEarlyCopyPreservesOriginalOwner(t *testing.T) {
+	c := newCloud(t, true)
+	r := c.p.Resolver()
+	k := c.task("cut2")
+	c.p.c.plan.add(k.source())
+	c.resolve(r, c.task("cut"))
+	acc, _ := c.store.Get(share.PikPak)
+	acc.UID = "another"
+	_ = c.store.Put(acc)
+	if err := r.Finish(k.ctx(), k.raw); err == nil || len(c.trashed) != 0 || k.source().Temp != "copy1-cut2" {
+		t.Fatalf("更换账号后保留原账号回执，不能误判成功：%v", err)
 	}
 }
 
@@ -415,10 +632,10 @@ func TestPlanFromList(t *testing.T) {
 		}
 	}
 	next := taskSource{Share: "VPshare", Pwd: pass, File: "x"}
-	if got := c.p.c.plan.batch("me", next, 100); !slices.Equal(got, []string{"x", "long"}) {
+	if got := c.p.c.plan.batch(&next, 100); !slices.Equal(got, []string{"x", "long"}) {
 		t.Fatalf("一起存的：%v", got)
 	}
-	if got := c.p.c.plan.batch("me", next, -1); !slices.Equal(got, []string{"x"}) {
+	if got := c.p.c.plan.batch(&next, -1); !slices.Equal(got, []string{"x"}) {
 		t.Fatalf("不知道剩多少时只存一个：%v", got)
 	}
 }

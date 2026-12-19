@@ -19,7 +19,7 @@ func TestTransferPersistsWhenDownloadURLFails(t *testing.T) {
 	var once sync.Once
 	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		failed := false
-		if req.URL.Path == "/1/clouddrive/file/download" {
+		if req.URL.Path == "/1/clouddrive/file/download" && !isShareRequest(t, req) {
 			once.Do(func() { failed = true })
 		}
 		if failed {

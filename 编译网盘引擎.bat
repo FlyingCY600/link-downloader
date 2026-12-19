@@ -7,7 +7,7 @@ where go >nul 2>nul || (
     exit /b 1
 )
 pushd "%~dp0pan"
-go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o bin\pan-engine.exe .\cmd\pan-engine
+go build -tags nowebtorrent,purego_utp,nosqlite -trimpath -ldflags "-s -w" -o bin\pan-engine.exe .\cmd\pan-engine
 set "ERR=%errorlevel%"
 popd
 if not "%ERR%"=="0" (

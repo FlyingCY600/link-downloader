@@ -9,6 +9,24 @@ import androidx.compose.runtime.setValue
 import org.json.JSONArray
 import org.json.JSONObject
 
+private fun removalItems(result: JSONObject?): List<JSONObject> {
+    val items = result?.optJSONArray("items") ?: return emptyList()
+    return (0 until items.length()).mapNotNull { items.optJSONObject(it) }
+}
+
+internal fun removalMessage(result: JSONObject?): String {
+    val kept = removalItems(result).count { it.optString("status") == "kept" && it.optString("reason") != "requested" }
+    val failed = result?.optInt("failed") ?: 0
+    if (kept == 0 && failed == 0) return ""
+    val deleted = result?.optInt("deleted") ?: 0
+    return "任务已移除。已删除 $deleted 个文件，无法核实归属而保留 $kept 个，未能删除 $failed 个。请检查保存目录。"
+}
+
+internal fun removedPaths(paths: Map<String, String>, result: JSONObject?): List<String> =
+    removalItems(result).filter { it.optString("kind") == "file" }.groupBy { it.optString("id") }
+        .filterValues { rows -> rows.all { it.optString("status") in listOf("deleted", "missing") } }
+        .keys.mapNotNull { paths[it] }
+
 internal class BatchRemoval {
     var waiting by mutableStateOf(false)
         private set
@@ -31,12 +49,38 @@ internal class BatchRemoval {
     }
 }
 
+/** 先到的回信或任务事件只登记一次。移除后仍记住批次号，防止迟到的回信重建任务。 */
+internal class PanReceipts {
+    private val known = HashMap<String, Long>()
+
+    fun claim(id: String, local: Long) {
+        if (id.isNotEmpty()) known[id] = local
+    }
+
+    fun find(id: String) = known[id]
+
+    fun missing(tasks: Collection<PanTask>, batches: List<PanBatch>): List<List<PanTask>> {
+        // 增量事件可能分多次推送。重开时引擎完整列表返回每批实际剩余的数量。
+        val groups = tasks.asSequence().filter { it.batchId.isNotEmpty() && it.batchId !in known }.groupBy { it.batchId }
+        if (groups.isEmpty()) return emptyList()
+        val registered = HashMap<String, Long>()
+        for (batch in batches) for (id in batch.taskIds) registered[id] = batch.id
+        return groups.values.filter { group ->
+            val first = group.first()
+            val local = group.firstNotNullOfOrNull { registered[it.id] }
+            if (local != null) claim(first.batchId, local)
+            local == null && group.size == first.batchSize
+        }
+    }
+}
+
 /** 页面划掉后，批次登记、流量保护、系统通知、媒体库和前台服务仍需跟进任务。 */
 class PanTransfers(private val app: LinkApplication) {
     val batches = mutableStateListOf<PanBatch>()
     private val prefs = app.getSharedPreferences("pan", Context.MODE_PRIVATE)
     private val warned = HashMap<Long, Int>()
     private val scanned = HashSet<String>()
+    private val receipts = PanReceipts()
 
     init {
         runCatching {
@@ -49,6 +93,14 @@ class PanTransfers(private val app: LinkApplication) {
     }
 
     fun onTasks() {
+        if (PanEngine.alive && PanEngine.tasksLoaded) {
+            for (group in receipts.missing(PanEngine.tasks.values, batches)) {
+                val t = group.first()
+                val title = t.name.ifEmpty { "已加入的下载" } + if (group.size > 1) " 等 ${group.size} 个文件" else ""
+                // 只有引擎快照时，不猜分享链接、账号或自动上传设置。
+                Addition(t.provider, title, "", t.saveDir, "").register(group, recovered = true)
+            }
+        }
         checkBatches()
         NetGuard.onPanTasks()
         keepRunning()
@@ -68,21 +120,37 @@ class PanTransfers(private val app: LinkApplication) {
             if (error.isNotEmpty()) return
             val added = (result as? JSONObject)?.optJSONArray("added") ?: return
             if (added.length() == 0) return
-            val tasks = List(added.length()) { PanTask.from(added.getJSONObject(it)) }
-            tasks.forEach { PanEngine.tasks.putIfAbsent(it.id, it) }
-            val b = PanBatch(newBatchId(), provider, title, url, dir, tasks.map { it.id }, System.currentTimeMillis(), "active")
-            app.cloud.flagBatch(b.id, owner)
-            batches.add(b)
+            register(List(added.length()) { PanTask.from(added.getJSONObject(it)) })
+        }
+
+        internal fun register(tasks: List<PanTask>, recovered: Boolean = false) {
+            val first = tasks.first()
+            val ids = tasks.map { it.id }
+            val local = receipts.find(first.batchId)
+            val b: PanBatch
+            if (local != null) {
+                b = batches.firstOrNull { it.id == local } ?: return
+                if (recovered || !b.confirmReceipt(provider, title, url, dir, ids)) return
+            } else {
+                tasks.forEach { PanEngine.tasks.putIfAbsent(it.id, it) }
+                b = PanBatch(newBatchId(), provider, title, url, dir, ids, System.currentTimeMillis(), "active")
+                b.awaitingReply = recovered
+                receipts.claim(first.batchId, b.id)
+                batches.add(b)
+            }
+            if (!recovered) app.cloud.flagBatch(b.id, owner)
             saveBatches()
             batch = b
-            DownloadService.start(app)
+            if (!recovered && b.state == TaskStatus.DONE && ids.all { PanEngine.tasks[it]?.status == TaskStatus.COMPLETED }) {
+                app.cloud.batchFinished(b)
+            } else if (!recovered) DownloadService.start(app)
         }
     }
 
     /** 引擎自己接着下的（重新打开 App 时没下完的），和重新打开时还在等 Wi-Fi 的：也要有前台服务，
      *  没有的话切到后台、锁屏就被系统停住了。回到 App 时也调一次：App 不在前面时系统不让启动 */
     fun keepRunning() {
-        if (!DownloadService.running && (PanEngine.activeCount > 0 || NetGuard.holding)) runCatching { DownloadService.start(app) }
+        DownloadService.keepRunning(app)
     }
 
     /** 新的一批的编号。不能直接用当前时间：「全部下载」时好几批会在同一毫秒加进来，编号一样，「下载」页一打开就闪退
@@ -95,15 +163,19 @@ class PanTransfers(private val app: LinkApplication) {
 
     fun remove(b: PanBatch, deleteFiles: Boolean, after: (List<String>) -> Unit) {
         if (b !in batches || !b.removal.begin()) return
-        val paths = if (deleteFiles) b.tasks().mapNotNull { it.filePath.takeIf(String::isNotEmpty) } else emptyList()
+        val byId = if (deleteFiles) b.tasks().filter { it.filePath.isNotEmpty() }.associate { it.id to it.filePath } else emptyMap()
+        var paths = emptyList<String>()
         PanEngine.call("removeMany", JSONObject().put("ids", JSONArray(b.taskIds)).put("deleteFile", deleteFiles),
-            save = { _, error ->
+            save = { response, error ->
+                val result = response as? JSONObject
                 val confirmed = b.removal.finish(error) {
+                    paths = removedPaths(byId, result)
                     batches.remove(b)
                     app.cloud.forgetBatch(b.id)
                     saveBatches()
                     scan(paths)
                 }
+                if (confirmed) removalMessage(result).takeIf { it.isNotEmpty() }?.let { PanEngine.onMessage?.invoke(it) }
                 if (!confirmed && error.isNotEmpty()) {
                     PanEngine.onMessage?.invoke("未能确认移除，请核对任务和文件后重试：$error")
                 }

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"pandl/internal/share"
 )
 
 // 每个文件读一次。能认出的记录照常用，坏的部分随整个原件另存；备份失败时不能让空表覆盖原件。
@@ -83,6 +85,7 @@ func (m *Manager) loadTasks(obj map[string]json.RawMessage) bool {
 			}
 			switch t.Status {
 			case StatusRunning:
+				t.Recheck = t.FilePath != "" && t.Provider != share.Torrent
 				t.Crashes++
 				t.Status = StatusQueued
 				if t.Crashes >= 2 {

@@ -15,6 +15,7 @@ import (
 
 	"pandl/internal/account"
 	"pandl/internal/engine"
+	"pandl/internal/provider/staging"
 	"pandl/internal/share"
 )
 
@@ -29,8 +30,9 @@ type taskSource struct {
 	Name      string `json:"name"`
 	InSubdir  bool   `json:"inSubdir,omitempty"` // 文件在分享的子文件夹里（转存时要用）
 
-	TempFileID    int64  `json:"tempFileId,omitempty"`    // 临时转存到自己网盘后的文件 ID（下载完删除）
+	TempFileID    int64  `json:"tempFileId,omitempty"`    // 用于取下载地址，不能据此删除
 	TempS3KeyFlag string `json:"tempS3KeyFlag,omitempty"` // 临时文件的 S3KeyFlag
+	TempOwner     string `json:"tempOwner,omitempty"`
 }
 
 // Resolver 实现 queue.Resolver：用登录令牌获取分享文件的下载地址（不需要转存）。
@@ -64,7 +66,7 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 	var wrapped string
 	var persist json.RawMessage
 	// 转存成功后即由任务持有临时文件。后续取地址或跳转失败时，也要让队列保存 ID，
-	// 重试时复用这个文件，删除任务时再通过 Finisher 清理，避免重复转存和漏删。
+	// 重试时复用这个文件，避免重复转存。Finish 会提示用户自行核对。
 	failed := func(err error) (*engine.Source, error) {
 		if len(persist) == 0 {
 			return nil, err
@@ -73,11 +75,14 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 	}
 	var err error
 	if ts.TempFileID != 0 {
+		if ts.TempOwner != "" && ts.TempOwner != staging.Owner(acc.UID) {
+			return nil, engine.Permanent(staging.ErrAccountChanged)
+		}
 		// 之前已经临时转存过：直接用临时文件，不重复转存
 		wrapped, err = r.ownDownload(ctx, acc.Token, ts.TempFileID, ts.TempS3KeyFlag, ts)
 		var ce *codeError
 		if errors.As(err, &ce) && ce.code != codeNoTraffic && r.tempGone(ctx, acc, ts.TempFileID) {
-			ts.TempFileID, ts.TempS3KeyFlag = 0, "" // 那一份没了：从头再来
+			ts.TempFileID, ts.TempS3KeyFlag, ts.TempOwner = 0, "", "" // 那一份没了：从头再来
 			persist, _ = json.Marshal(ts)
 		}
 	}

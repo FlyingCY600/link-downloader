@@ -55,7 +55,7 @@ func TestShareStageNote(t *testing.T) {
 		}
 		return n
 	}
-	if n := ask(gb); n.Text != "" || s.asked != 0 {
+	if n := ask(gb); n.Text != s.note || !n.Warn || !n.Login || s.asked != 0 {
 		t.Fatalf("没登录时只提醒登录，不查空间：%+v", n)
 	}
 	s.note = ""

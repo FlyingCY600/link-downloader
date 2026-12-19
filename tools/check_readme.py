@@ -15,6 +15,9 @@ sys.path.insert(0, ROOT)
 from app.help_guide import anchor  # noqa: E402
 
 SAME = ('使用条款与免责声明', '权利人联系', '许可证')      # 用户说过一字不改
+# 机主明确同意过的改动：线上还是旧写法时，先按这里换成新写法再比。发布后线上已是新写法，这一条不再起作用，可以删。
+# 2026-12-18：随包的 FFmpeg 是 GPL 构建，原来写的「LGPL / GPL」不准确。
+APPROVED = (('FFmpeg（LGPL / GPL）', 'FFmpeg（GPL-3.0，仅电脑版随包）'),)
 ROBOT = {'https://claude.ai'}          # 不让脚本打开（403），浏览器里是好的
 OLD = r'\d\.\d(?:\.\d)? 起[）)，。、：]|（\d\.\d 起|别用 Edge|不要用 Edge|赞助'      # 不该再有的说法
 bad = []
@@ -88,6 +91,8 @@ lines = text[files[0]].count('\n')
 if lines > 150:
     bad.append(f'README 有 {lines} 行，超过 150')
 online = subprocess.run(['git', '-C', ROOT, 'show', 'origin/main:README.md'], capture_output=True, check=True).stdout.decode('utf-8').replace('\r\n', '\n')
+for old, new in APPROVED:
+    online = online.replace(old, new)
 for t in SAME:
     if section(online, t) != section(text[files[0]], t) or not section(online, t):
         bad.append(f'「{t}」和线上的不一样')

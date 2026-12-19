@@ -23,6 +23,7 @@ class LinkApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         CrashLog.install(filesDir)
+        Ffmpeg.attach(this)
         AppInit.ensure(this)
     }
 }

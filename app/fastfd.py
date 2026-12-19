@@ -33,7 +33,7 @@ def state_path(tmpfilename):
 
 def candidates(info):
     """下载地址 + 备用地址（B站 的 url_candidates，已经按测速排好序，见 core.pick_fast_urls）"""
-    urls = [info.get('url'), *(info.get('url_candidates') or [])]
+    urls = [info.get('vd_verified_url'), info.get('url'), *(info.get('url_candidates') or [])]
     return list(dict.fromkeys(u for u in urls if u))
 
 
@@ -99,7 +99,8 @@ def fd_class():
             state = state_path(tmp)
             if not self.params.get('continuedl', True):
                 _remove(tmp, state, state + '.tmp')
-            if conns <= 1 and not os.path.exists(state) and not os.path.exists(tmp):
+            douyin = info_dict.get('extractor_key') == 'DouyinShare'
+            if not douyin and conns <= 1 and not os.path.exists(state) and not os.path.exists(tmp):
                 return self._plain(filename, info_dict)
             urls = candidates(info_dict)
             if not urls or not all(hasattr(self, name) for name in _NEEDED):
@@ -153,10 +154,12 @@ def fd_class():
             retries = 10 ** 9 if retries == float('inf') else int(retries or 0)
             sleep_fn = (self.params.get('retry_sleep_functions') or {}).get('http')
             attempt = 0
+            best = fastdl.saved_progress(tmp, state)[0] if os.path.isfile(state) else 0
             while True:
                 dl = fastdl.FastDownloader(
                     urls, headers, tmp, urlopen, on_progress=on_progress, is_cancelled=stopping,
                     connections=conns, total_hint=info_dict.get('filesize') or info_dict.get('filesize_approx') or 0,
+                    expected_size=info_dict.get('filesize') if douyin else None,
                     resource=(info_dict.get('extractor_key'), info_dict.get('vd_source_id', info_dict.get('id')),
                               info_dict.get('format_id')),
                     state_path=state, max_request=chunk, adopt_partial=True, spread=1, on_stall=self.params.get('vd_on_stall'))
@@ -166,6 +169,8 @@ def fd_class():
                 except fastdl.Cancelled:
                     pass
                 except fastdl.RangeUnsupported as e:
+                    if douyin:
+                        raise
                     # 服务器其实不支持分段：删掉多连接的临时文件，交给 yt-dlp 单连接从头下
                     self.report_warning(f'这个地址不支持多连接下载，改用单连接：{e}')
                     _remove(tmp, state, state + '.tmp')
@@ -177,8 +182,11 @@ def fd_class():
                         if not isinstance(e, (TransportError, fastdl.DownloadFailed, *_RETRYABLE)):
                             raise
                         # 断网、服务器出错：等一会儿再试（和 yt-dlp 自己的下载器一样按 retry_sleep_functions 等），
-                        # 已经下好的部分不会重下。这一轮下到了数据就不算失败次数
-                        attempt = 1 if dl.fetched else attempt + 1
+                        # 只有可续传进度确实增加才重置计数。每次从头收到同一段也会增加 fetched，
+                        # 若据此重置，不支持续传或资源反复变化时会一直重试，留下大量临时副本。
+                        saved = fastdl.saved_progress(tmp, state)[0] if dl.fetched else 0
+                        attempt = 1 if saved > best else attempt + 1
+                        best = max(best, saved)
                         if attempt > retries:
                             raise
                         wait = sleep_fn(n=attempt - 1) if sleep_fn else 1

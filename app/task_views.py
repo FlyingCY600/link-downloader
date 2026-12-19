@@ -2,7 +2,7 @@
 import os
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
-from . import core, icons, theme, logsafe, ui
+from . import core, ffprog, icons, theme, logsafe, ui
 from .cloud_ui import task_cloud_text
 from .theme import c
 from .ui import Card, HLine, IconButton, PlatformTag, ProgressLine
@@ -151,7 +151,8 @@ class TaskView(Card):
         clip_wait = s == core.RUNNING and bool(task.section) and not task.downloaded
         rec = s == core.RUNNING and task.live
         saving = rec and bool(task._stop or task.stage)         # 点了「结束录制」，正在收尾
-        self.bar.set_state(task.progress, role, indeterminate=(s == core.MERGING or clip_wait or rec))
+        post = task.post if s == core.MERGING else None         # 合并、转换干到哪了：知道了进度条就照着走
+        self.bar.set_state(post or task.progress, role, indeterminate=(s == core.MERGING and not post or clip_wait or rec))
 
         parts = []
         if clip_wait:
@@ -209,7 +210,7 @@ class TaskView(Card):
             stage = '正在停下来…' if task._stop else task.retry or task.stage
             status = f'{task.progress * 100:.0f}%' + (f' · {stage}' if stage else '')
         elif s == core.MERGING and task.stage:
-            status = f'{task.stage}…'
+            status = task.stage + (ffprog.post_text(post, task.post_eta) or '…')
         if s == core.FAILED and task.error:
             status = f'失败：{logsafe.redact(task.error)}'
             if task.recovery and task.filepath:

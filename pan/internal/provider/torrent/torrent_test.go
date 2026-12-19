@@ -62,6 +62,7 @@ func seedInfo(t *testing.T, parent string, mi *metainfo.MetaInfo, uploadBps int)
 	cfg.DataDir = parent
 	cfg.Seed = true
 	cfg.NoDHT = true
+	cfg.NoDefaultPortForwarding = true
 	cfg.DisableTrackers = true
 	cfg.ListenPort = 0
 	cfg.ListenHost = func(string) string { return "127.0.0.1" }
@@ -93,6 +94,7 @@ func testManager(t *testing.T, seeder *torrent.Client) *Manager {
 	m := New(t.TempDir(), nil)
 	m.testConfig = func(cfg *torrent.ClientConfig) {
 		cfg.NoDHT = true
+		cfg.NoDefaultPortForwarding = true
 		cfg.DisableTrackers = true
 		cfg.ListenHost = func(string) string { return "127.0.0.1" }
 		cfg.DisableIPv6 = true

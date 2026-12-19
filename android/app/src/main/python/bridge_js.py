@@ -46,6 +46,10 @@ def set_js_engine(engine):
 
 
 def _register_v8_provider():
+    # PyBridge.init 在后台预加载前就会注册 V8。先让更新包走与解析器相同的自检和回退，
+    # 再从最终选定的内核导入注册接口。没有更新时保留原来的延迟加载。
+    if bridge._core_override:
+        bridge._core.yt()
     from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
     from yt_dlp.extractor.youtube.jsc.provider import (
         JsChallengeProviderError,

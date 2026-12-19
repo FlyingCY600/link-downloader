@@ -13,6 +13,193 @@ from .support import core_settings
 from . import _TMP
 
 
+class IwaraQualityTest(unittest.TestCase):
+    """Source 与 preview 都没写分辨率，顺序和大小都不能决定哪条是原画。"""
+
+    def setUp(self):
+        from unittest import mock
+        self.enterContext(mock.patch.object(sys, 'path', [BRIDGE, *sys.path]))
+        import android_bridge as b
+        self.b = b
+        self.enterContext(mock.patch.multiple(b, _core=core, _codec_pref='compat', _show_hdr=True, _history=mock.Mock(lookup=lambda _: [])))
+
+    @staticmethod
+    def info(*ids):
+        levels = ['preview', '360', '540', 'Source']
+        return dict(id='test', title='t', extractor_key='Iwara', formats=[
+            dict(format_id=fid, height=int(fid) if fid.isdigit() else None, quality=levels.index(fid),
+                 ext='mp4', url=f'https://media.example.invalid/{fid}.mp4') for fid in ids or levels])
+
+    def both(self, info):
+        return core.build_options(info), self.b._phone_options(info)[1]
+
+    def test_order(self):
+        from itertools import permutations
+        # 覆盖两组实测顺序 360、540、Source、preview 和 Source、540、360、preview。
+        want = [('Source', '原画', 0), ('540', '540p', 540), ('360', '360p', 360), ('preview', '预览', 0)]
+        failures = []
+        for order in permutations(['preview', '360', '540', 'Source']):
+            info = self.info(*order)
+            for platform, opts in zip(('pc', 'phone'), self.both(info)):
+                videos = [(o.format, o.tag, o.res) for o in opts if o.kind == 'video']
+                summary = core.short_summary(info, opts)
+                if videos != want or summary != '最高 原画':
+                    failures.append((platform, order, videos, summary))
+        self.assertFalse(failures, f'{len(failures)}/48 选项或摘要有误：{failures[:1]}')
+
+    def test_without_source(self):
+        for info in (self.info('preview', '540', '360'), self.info('360', '540', 'preview')):
+            for height in (None, 540):
+                next(f for f in info['formats'] if f['format_id'] == 'preview').update(height=height, tbr=9999)
+                for opts in self.both(info):
+                    self.assertEqual([o.format for o in opts if o.kind == 'video'], ['540', '360', 'preview'])
+                    self.assertEqual(core.short_summary(info, opts), '最高 540p')
+
+    def test_webm_and_audio(self):
+        from unittest.mock import patch
+        self.enterContext(patch.object(self.b, '_media_caps', types.SimpleNamespace(container_for=lambda *args: 'webm')))
+        for fid in ('Source', '540', 'preview'):
+            info = self.info()
+            next(f for f in info['formats'] if f['format_id'] == fid).update(vcodec='vp09', acodec='none', ext='webm')
+            info['formats'].append(dict(format_id='opus', vcodec='none', acodec='opus', ext='webm'))
+            for opts in self.both(info):
+                self.assertEqual([o.streams[0][0] for o in opts if o.kind == 'video'], ['Source', '540', '360', 'preview'])
+                self.assertIn(fid + '+opus', [o.format for o in opts])
+
+    def test_source_tied_with_webm(self):
+        from unittest.mock import patch
+        self.enterContext(patch.object(self.b, '_media_caps', types.SimpleNamespace(container_for=lambda *args: 'webm')))
+        for webm in ('Source', '540'):
+            for height, want in [(540, ['Source', '540', '360', 'preview']),
+                                 (360, ['540', 'Source', '360', 'preview'])]:
+                with self.subTest(webm=webm, height=height):
+                    info = self.info()
+                    info['formats'][-1]['height'] = height
+                    next(f for f in info['formats'] if f['format_id'] == webm).update(vcodec='vp09', acodec='none', ext='webm')
+                    info['formats'].append(dict(format_id='opus', vcodec='none', acodec='opus', ext='webm'))
+                    for opts in self.both(info):
+                        self.assertEqual([o.streams[0][0] for o in opts if o.kind == 'video'], want)
+
+    def test_hdr(self):
+        info = self.info()
+        info['formats'][-1]['dynamic_range'] = 'HDR10'
+        for opts in self.both(info):
+            self.assertEqual(opts[0].label.split(' · ')[0], '原画 HDR')
+        self.b._show_hdr = False
+        for opts in (core.build_options(info, hdr=False), self.b._phone_options(info)[1]):
+            self.assertEqual([o.format for o in opts if o.kind == 'video'], ['540', '360', 'preview'])
+
+    @needs('PySide6')
+    def test_presets(self):
+        from app.results_page import ResultsPage
+        for info, preset, want in [(self.info(), 'best', 'Source'), (self.info(), 540, '540'), (self.info(), 480, '360'),
+                                   (self.info('Source', '540', 'preview'), 360, '540'),
+                                   (self.info('Source', 'preview'), 720, 'Source')]:
+            opts = core.build_options(info)
+            picked = []
+            combo = types.SimpleNamespace(count=lambda: len(opts), itemData=opts.__getitem__, setCurrentIndex=picked.append)
+            ResultsPage._apply_preset(types.SimpleNamespace(_preset_value=lambda: preset), types.SimpleNamespace(combo=combo))
+            self.assertEqual(opts[picked[0]].format, want, preset)
+
+    def test_audio(self):
+        info = self.info()
+        for i, f in enumerate(info['formats']):
+            f.update(filesize=i+1, acodec='aac')
+        for opts in self.both(info):
+            self.assertEqual({o.format for o in opts if o.kind == 'audio'}, {'360'})
+
+    def test_phone_retry(self):
+        info = self.info()
+        for f in info['formats']:
+            f['format_note'] = f['format_id']
+        opts = self.b._phone_options(info)[1]
+        by_id = {o.format: o for o in opts if o.kind == 'video'}
+        self.assertNotIn(by_id['preview'], self.b._fallback_options(opts, by_id['Source']))
+        self.assertFalse(self.b._fallback_options(opts, by_id['preview']))
+
+    def test_requests_and_reopen(self):
+        from unittest import mock
+        from app.core import direct_media
+        from bridge_resume import _signature
+        info = self.info()
+        other = self.info('Source', '540', '360', 'preview')
+        b = self.b
+        result = b._video_result(info, 'unused', None, core._Logger(), probe=False)
+        self.addCleanup(b.release_result, result['key'])
+        desktop = core.build_options(info)
+        fresh = b._phone_options(other)[1]
+        cb = mock.Mock(is_cancelled=lambda: False)
+        for index, fid in enumerate(['Source', '540', '360', 'preview']):
+            item = result['options'][index]
+            self.assertEqual(item.get('preview', False), fid == 'preview')
+            self.assertEqual(direct_media._format(info, desktop[index])['format_id'], fid)
+            old = core.QualityOption(fid, fid, fid, 'video', res=int(fid) if fid.isdigit() else 0, streams=[(fid, 0)])
+            self.assertEqual(b._choice(old), item['choice'])
+            self.assertEqual(_signature(info, old), _signature(other, fresh[index]))
+            with tempfile.TemporaryDirectory(dir=_TMP) as dest, mock.patch.object(
+                    b, '_download_option', return_value=(['video.mp4'], [])) as request:
+                reply = json.loads(b.download(result['key'], item['choice'], dest, cb, want_subs=False))
+                self.assertEqual(request.call_args.args[1].streams[0][0], fid)
+                self.assertEqual(reply['choice'], item['choice'])
+
+    @needs('yt_dlp')
+    def test_old_tasks(self):
+        from unittest import mock
+        from app import task_store
+        from app.history import History, video_key
+        b = self.b
+        history = History(':memory:')
+        self.addCleanup(history.conn.close)
+        self.enterContext(mock.patch.object(b, '_history', history))
+        url = 'https://media.example.invalid/test'
+        info = dict(self.info('360', '540', 'Source', 'preview'), webpage_url=url)
+        other = dict(self.info('Source', '540', '360', 'preview'), webpage_url=url)
+        history.add_parse('video', video_key(info), 't', '', '', url)
+        parsed = self.enterContext(mock.patch.object(core, 'extract', return_value=other))
+        cb = mock.Mock(is_cancelled=lambda: False)
+        dest = self.enterContext(tempfile.TemporaryDirectory(dir=_TMP))
+        work = self.enterContext(tempfile.TemporaryDirectory(dir=_TMP))
+        self.enterContext(mock.patch.object(task_store, 'PATH', os.path.join(dest, 'tasks.json')))
+        core.yt()
+        for fid in ('Source', '540', 'preview'):
+            opt = core.QualityOption(fid, fid, fid, 'video', res=540 if fid == '540' else 0, streams=[(fid, 0)])
+            video = core.ParsedVideo(url=url, info=info, title='t', platform='Iwara', duration=1, uploader='', options=[opt])
+            task = core.DownloadTask(video, opt, dest)
+            task.status = core.PAUSED
+            saved = task_store._snapshot([task])
+            saved[0]['option'].pop('variant', None)
+            with open(task_store.PATH, 'w', encoding='utf8') as out:
+                json.dump(saved, out)
+            restored, = task_store.load()
+            params = core.DownloadManager(core_settings, None, None)._build_opts(restored, core._Logger())
+            with core.new_ydl(dict(params, quiet=True, check_formats=False)) as ydl:
+                selected = ydl.process_video_result(dict(other, formats=[dict(f) for f in other['formats']]), download=False)
+            self.assertEqual(selected['format_id'], fid)
+            key = b.results.remember((info, [opt]))
+            self.addCleanup(b.release_result, key)
+            token = b.video_resume_token(key, b._choice(opt))
+            parsed.return_value = other
+            back = json.loads(b.video_resume(token, work, cb))
+            self.assertIn('key', back)
+            self.addCleanup(b.release_result, back['key'])
+            self.assertEqual(back['choice'], b._choice(opt))
+            self.assertFalse(back['restart'])
+            parsed.return_value = dict(other, formats=[f for f in other['formats'] if f['format_id'] != fid])
+            self.assertIn('error', json.loads(b.video_resume(token, work, cb)))
+
+    def test_official_tiers_and_hdr(self):
+        def video(fid, q, title, dr):
+            return dict(format_id=fid, quality=q, format=title, ext='mp4', height=1080, vcodec='avc1', dynamic_range=dr)
+        info = dict(extractor_key='BiliBili', formats=[video('Source', 80, '1080P', 'SDR'),
+                    video('hd', 112, '1080P 高码率', 'SDR'), video('hdr', 125, 'HDR 真彩', 'HDR10')])
+        for opts in self.both(info):
+            self.assertEqual([o.format for o in opts if o.kind == 'video'], ['hdr', 'hd', 'Source'])
+            self.assertEqual(opts[2].tag, '1080P')
+        self.b._show_hdr = False
+        for opts in (core.build_options(info, hdr=False), self.b._phone_options(info)[1]):
+            self.assertEqual([o.format for o in opts if o.kind == 'video'], ['hd', 'Source'])
+
+
 class CodecPreferenceTest(unittest.TestCase):
     """同一清晰度有几种编码时选哪个：兼容 / 体积 / 画质 / 指定编码，电脑版和手机版一致（2-8）"""
 
@@ -968,6 +1155,81 @@ class SameNameTest(unittest.TestCase):
         self.assertEqual(user.read_bytes(), b'neighbor')
         self.assertEqual([o['path'] for o in task.outputs], [task.filepath])
 
+    def test_original_restart(self):
+        from unittest.mock import patch
+        task = self.task(1, 'restart')
+        info = task.video.info
+        info['extractor_key'] = 'DouyinShare'
+        info['webpage_url'] += '?page'
+        info['formats'][0].update(width=3840, height=2160, filesize=520)
+        task.option.streams = [('v', 520)]
+        task.status = core.FAILED
+        task, = self.restart(task)
+        self.assertTrue(task.refresh_source)
+        self.assertNotIn('url', task.video.info.get('formats', [{}])[0])
+        with patch.object(core, 'extract', return_value=info):
+            self.manager._reparse(task, task.video.info, core._Logger())
+        self.assertEqual(task.video.info['formats'][0]['height'], 2160)
+
+    def test_original_restart_from_older_version(self):
+        """2.9.0 存下的失败抖音任务只有身份字段，没有画质记录。升级后重试不能永远报「没拿到原来的画质」。"""
+        from unittest.mock import patch
+
+        def saved(title, keep_formats):
+            task = self.task(1, title)
+            info = task.video.info
+            info['extractor_key'] = 'DouyinShare'
+            info['webpage_url'] += '?page'
+            info['formats'][0].update(width=3840, height=2160, filesize=520)
+            task.option.streams = [('v', 520)]
+            task.status = core.FAILED
+            task, = self.restart(task)
+            self.assertTrue(task.refresh_source)
+            if not keep_formats:
+                # 2.9.0 的存盘内容：_IDENTITY_KEYS 加 vd_source_id、ext、duration，见 fa17df1 的 task_store._snapshot
+                task.video.info.pop('formats')
+                self.assertLessEqual(set(task.video.info), {*core._IDENTITY_KEYS, 'vd_source_id', 'ext', 'duration'})
+            return task, info
+
+        task, info = saved('legacy', False)
+        with patch.object(core, 'extract', return_value=info):
+            new = self.manager._reparse(task, task.video.info, core._Logger())
+        self.assertIs(task.video.info, new)
+        self.assertEqual((new['formats'][0]['height'], new['formats'][0]['url']), (2160, info['formats'][0]['url']))
+        # 没有画质记录时，作品和格式编号仍要对得上。
+        for change in (dict(id='other'), dict(formats=[dict(info['formats'][0], format_id='720p')]),
+                       dict(extractor_key='Generic')):
+            task, info = saved('legacy-' + next(iter(change)), False)
+            old = task.video.info
+            with patch.object(core, 'extract', return_value=dict(info, **change)), \
+                    self.assertRaises(core.yt().DownloadError):
+                self.manager._reparse(task, old, core._Logger())
+            self.assertIs(task.video.info, old)
+        # 有记录的任务照旧严格比对：宽高、大小任何一项变了都不接着下。
+        for change in (dict(height=1080), dict(filesize=40)):
+            task, info = saved('strict-' + next(iter(change)), True)
+            old = task.video.info
+            self.assertEqual(old['formats'][0]['height'], 2160)
+            with patch.object(core, 'extract', return_value=dict(info, formats=[dict(info['formats'][0], **change)])), \
+                    self.assertRaises(core.yt().DownloadError):
+                self.manager._reparse(task, old, core._Logger())
+            self.assertIs(task.video.info, old)
+
+    def test_refresh_original(self):
+        from unittest.mock import patch
+        task = self.task(1, 'original')
+        info = task.video.info
+        info['extractor_key'] = 'DouyinShare'
+        fid = task.option.format
+        task.option.streams = [(fid, 0)]
+        fmt = dict(format_id=fid, url=info['webpage_url'], width=3840, height=2160, filesize=520)
+        info['formats'] = [fmt]
+        for change in (dict(formats=[dict(fmt, filesize=40)]), dict(id='other'), dict(formats=[dict(fmt, height=1080)])):
+            with patch.object(core, 'extract', return_value=dict(info, **change)), self.assertRaises(core.yt().DownloadError):
+                self.manager._reparse(task, info, core._Logger())
+        self.assertEqual(task.video.info['formats'][0]['height'], 2160)
+
+
     def test_refresh_after_restart(self):
         from pathlib import Path
         from unittest.mock import patch
@@ -1195,6 +1457,315 @@ class SameNameTest(unittest.TestCase):
             self.assertEqual(Path(task.filepath).read_bytes(), self.data['/1.mp4'])
             self.assertFalse(task.danmaku_xml)
             self.assertFalse(list(self.dest.glob('.vd-*')))
+
+    def test_cancel_blocked_subtitle_runs_next(self):
+        import threading
+        import time
+        from pathlib import Path
+        from .support import _Server
+        reached, release, done = (threading.Event() for _ in range(3))
+        part = b'1\n00:00:00,000 --> 00:00:00,100\n' + b'x' * 8192
+
+        def serve(h, n):
+            h.send_response(200)
+            h.send_header('Content-Length', str(len(part) + 2))
+            h.end_headers()
+            h.wfile.write(part)
+            if n == 2:
+                reached.set()
+            release.wait(12)
+            h.wfile.write(b'\n\n')
+        server = _Server(serve)
+        self.addCleanup(server.close)
+        self.settings.max_concurrent = 2
+        self.settings.embed_subs = False
+        first, second, last = self.task(1), self.task(2), self.task(1)
+        old = self.dest / '同名 [120p].mp4'
+        old.write_bytes(b'mine')
+        for task in (first, second):
+            task.video.info['subtitles'] = {'zh': [{'url': f'http://127.0.0.1:{server.port}/sub.srt', 'ext': 'srt'}]}
+        self.manager.on_update = lambda t: done.set() if t is last and t.status == core.DONE else None
+        try:
+            for task in (first, second, last):
+                self.manager.add(task)
+            self.assertTrue(reached.wait(6), (first.error, second.error))
+            self.assertEqual(last.status, core.QUEUED)
+            partial = Path(first.filepath).with_suffix('.zh.srt.part')
+            for _ in range(100):
+                if partial.exists():
+                    break
+                time.sleep(0.01)
+            self.assertTrue(partial.exists())
+            self.manager.cancel(first)
+            self.assertTrue(first._settled.wait(2))
+            self.assertEqual(first.status, core.CANCELED)
+            self.assertTrue(done.wait(4), last.error)
+            self.assertEqual(Path(last.filepath).read_bytes(), self.data['/1.mp4'])
+            self.assertEqual(Path(second.filepath).read_bytes(), self.data['/2.mp4'])
+            self.assertFalse(partial.exists())
+        finally:
+            release.set()
+            for task in (first, second, last):
+                task._settled.wait(8)
+        self.assertEqual(second.status, core.DONE, second.error)
+        self.assertEqual(Path(second.filepath).with_suffix('.zh.srt').read_bytes(), part + b'\n\n')
+        self.assertEqual(old.read_bytes(), b'mine')
+        self.assertEqual(server.count, 2)
+        self.assertFalse(list(self.dest.glob('.vd-*')))
+
+    def test_subtitle_offline_has_limited_retries(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from .support import _Server
+        server = _Server(lambda h, n: h.send_error(503))
+        self.addCleanup(server.close)
+        task = self.task(1)
+        task.video.info['subtitles'] = {'zh': [{'url': f'http://127.0.0.1:{server.port}/sub.srt', 'ext': 'srt'}]}
+        with patch.object(core, '_retry_sleep', lambda n: 0):
+            self.manager._download(task)
+        self.assertEqual(task.status, core.DONE, task.error)
+        self.assertEqual(Path(task.filepath).read_bytes(), self.data['/1.mp4'])
+        self.assertIn(server.count, (2, 3))
+        self.assertFalse(task.attachments)
+
+    def test_resume_does_not_claim_unrelated_subtitle(self):
+        self._resume_with_neighbor('before', '.zh.srt.part')
+
+    def test_resume_preserves_subtitle_added_while_waiting_for_slot(self):
+        self._resume_with_neighbor('slot', '.zh.srt.part')
+
+    def test_resume_preserves_subtitle_added_during_playlist_read(self):
+        self._resume_with_neighbor('manifest', '.zh.srt')
+
+    def _resume_with_neighbor(self, when, suffix):
+        from pathlib import Path
+        from unittest.mock import patch
+        task = self.task(1)
+        self.settings.embed_subs = False
+        self.data['/sub.srt'] = b'1\n00:00:00,000 --> 00:00:00,100\ntext\n\n'
+        url = task.video.url.rsplit('/', 1)[0] + '/sub.srt'
+        task.video.info['subtitles'] = {'zh': [{'url': url, 'ext': 'srt'}]}
+
+        def pause(t, _):
+            t._stop = 'pause'
+            raise core.yt().DownloadCancelled()
+        with patch.object(self.manager, '_download_extras', pause):
+            self.manager._download(task)
+        self.assertEqual(task.status, core.PAUSED)
+        neighbor = Path(task.filepath).with_suffix(suffix)
+
+        def place(fn):
+            def wrapped(*args, **kwargs):
+                value = fn(*args, **kwargs)
+                neighbor.write_bytes(b'mine')
+                return value
+            return wrapped
+
+        task._stop = None
+        if when == 'before':
+            neighbor.write_bytes(b'mine')
+            self.manager._download(task)
+        else:
+            target, name = (self.manager, '_network_again') if when == 'slot' else (core, 'fix_hls_subs')
+            with patch.object(target, name, place(getattr(target, name))):
+                self.manager._download(task)
+        self.assertEqual(task.status, core.DONE, task.error)
+        self.assertEqual(Path(task.filepath).read_bytes(), self.data['/1.mp4'])
+        self.assertTrue(neighbor.exists())
+        self.assertEqual(neighbor.read_bytes(), b'mine')
+        self.assertFalse(task.attachments)
+
+    def test_stalled_second_subtitle_keeps_video_and_first_subtitle(self):
+        import threading
+        from pathlib import Path
+        from .support import _Server
+        release = threading.Event()
+        subtitle = b'1\n00:00:00,000 --> 00:00:00,100\ntext\n\n'
+
+        def serve(h, n):
+            h.send_response(200)
+            h.send_header('Content-Length', str(len(subtitle)))
+            h.end_headers()
+            if n == 2:
+                release.wait(10)
+            h.wfile.write(subtitle)
+        server = _Server(serve)
+        self.addCleanup(server.close)
+        self.settings.embed_subs = False
+        self.settings.sub_langs = 'all'
+        self.manager._EXTRA_IDLE = 0.8
+        task = self.task(1)
+        task.video.info['subtitles'] = {lang: [{'url': f'http://127.0.0.1:{server.port}/{lang}.srt', 'ext': 'srt'}]
+                                        for lang in ('zh', 'en')}
+        try:
+            self.manager.add(task)
+            self.assertTrue(task._settled.wait(5))
+            self.assertEqual(task.status, core.DONE, task.error)
+            self.assertEqual(Path(task.filepath).read_bytes(), self.data['/1.mp4'])
+            self.assertEqual(server.count, 2)
+            self.assertEqual(len(task.attachments), 1)
+            self.assertEqual(Path(next(iter(task.attachments))).read_bytes(), subtitle)
+        finally:
+            release.set()
+            task._settled.wait(8)
+
+    INLINE = '1\n00:00:00,000 --> 00:00:00,100\n正文内嵌的字幕\n\n'
+    REMOTE = b'1\n00:00:00,000 --> 00:00:00,100\ntext\n\n'
+
+    def _inline_subtitle_task(self):
+        """zh 的正文就在解析结果里（B 站 CC/AI 字幕），yt-dlp 直接写文件，不经过下载器、没有进度回调。
+        en 走下载器，第一次请求只收到响应头就卡住。"""
+        import threading
+        from .support import _Server
+        reached, release = threading.Event(), threading.Event()
+
+        def serve(h, n):
+            h.send_response(200)
+            h.send_header('Content-Length', str(len(self.REMOTE)))
+            h.end_headers()
+            if n == 1:
+                reached.set()
+                release.wait(10)
+            h.wfile.write(self.REMOTE)
+        server = _Server(serve)
+        self.addCleanup(server.close)
+        self.addCleanup(release.set)
+        self.settings.embed_subs = False
+        self.settings.sub_langs = 'all'
+        task = self.task(1)
+        task.video.info['subtitles'] = {'zh': [{'ext': 'srt', 'data': self.INLINE}],
+                                        'en': [{'url': f'http://127.0.0.1:{server.port}/en.srt', 'ext': 'srt'}]}
+        return task, reached, release
+
+    def _inline_written(self):
+        written = list(self.dest.glob('.vd-*/*.zh.srt'))
+        self.assertEqual([p.read_bytes() for p in written], [self.INLINE.encode()])
+        return written[0]
+
+    def _delivered(self, task, *suffixes):
+        from pathlib import Path
+        video = Path(task.filepath)
+        self.assertEqual(task.status, core.DONE, task.error)
+        self.assertEqual(video.read_bytes(), self.data['/1.mp4'])
+        want = {str(video.with_suffix(s)): {'.zh.srt': self.INLINE.encode(), '.en.srt': self.REMOTE}[s] for s in suffixes}
+        self.assertEqual({p: Path(p).read_bytes() for p in task.attachments}, want)
+        self.assertEqual(sorted(o['path'] for o in task.outputs), sorted([str(video), *want]))
+        self.assertEqual(sorted(str(p) for p in self.dest.rglob('*')), sorted([str(video), *want]))
+
+    def test_cancel_removes_inline_subtitle(self):
+        for paused_first in (False, True):
+            with self.subTest(paused_first=paused_first):
+                task, reached, release = self._inline_subtitle_task()
+                self.manager.add(task)
+                try:
+                    self.assertTrue(reached.wait(6), task.error)
+                    self._inline_written()
+                    if paused_first:
+                        self.manager.pause_for_exit()
+                        self.assertTrue(task._settled.wait(4))
+                        self.assertEqual(task.status, core.PAUSED)
+                        self._inline_written()
+                    self.manager.cancel(task)
+                    self.assertTrue(task._settled.wait(4))
+                finally:
+                    release.set()
+                    task._settled.wait(8)
+                self.assertEqual(task.status, core.CANCELED)
+                self.assertEqual([str(p) for p in self.dest.rglob('*')], [])
+
+    def test_exit_pause_keeps_inline_subtitle(self):
+        self._exit_pause_inline(restart=False)
+
+    def test_exit_pause_keeps_inline_subtitle_after_restart(self):
+        self._exit_pause_inline(restart=True)
+
+    def _exit_pause_inline(self, restart):
+        task, reached, release = self._inline_subtitle_task()
+        self.manager.add(task)
+        try:
+            self.assertTrue(reached.wait(6), task.error)
+            self._inline_written()
+            self.manager.pause_for_exit()
+            self.assertTrue(task._settled.wait(4))
+            self.assertEqual(task.status, core.PAUSED)
+            self._inline_written()
+            release.set()
+            if restart:
+                task, = self.restart(task)
+                self.assertEqual(task.status, core.PAUSED)
+                self.manager._download(task)
+            else:
+                self.manager.resume(task)
+                self.assertTrue(task._settled.wait(8))
+        finally:
+            release.set()
+            task._settled.wait(8)
+        self._delivered(task, '.zh.srt', '.en.srt')
+
+    def test_stalled_subtitle_keeps_inline_subtitle(self):
+        self.manager._EXTRA_IDLE = 0.8
+        task, reached, release = self._inline_subtitle_task()
+        self.manager.add(task)
+        try:
+            self.assertTrue(task._settled.wait(6))
+        finally:
+            release.set()
+            task._settled.wait(8)
+        self._delivered(task, '.zh.srt')
+
+    def test_replaced_inline_subtitle_is_left_alone(self):
+        """临时目录里同名但内容不同的字幕是别人放的：不认领、不交付、不删除。"""
+        from pathlib import Path
+        for action in ('cancel', 'stall'):
+            with self.subTest(action=action):
+                self.manager._EXTRA_IDLE = 30 if action == 'cancel' else 1.5
+                task, reached, release = self._inline_subtitle_task()
+                task.video.title = task.video.info['title'] = action
+                self.manager.add(task)
+                try:
+                    self.assertTrue(reached.wait(6), task.error)
+                    other = self._inline_written()
+                    other.write_bytes(b'mine')
+                    if action == 'cancel':
+                        self.manager.cancel(task)
+                    self.assertTrue(task._settled.wait(6))
+                finally:
+                    release.set()
+                    task._settled.wait(8)
+                self.assertEqual(other.read_bytes(), b'mine')
+                if action == 'cancel':
+                    self.assertEqual(task.status, core.CANCELED)
+                    self.assertEqual([str(p) for p in self.dest.rglob('*') if p.is_file()], [str(other)])
+                else:
+                    self.assertEqual(task.status, core.DONE, task.error)
+                    self.assertEqual(Path(task.filepath).read_bytes(), self.data['/1.mp4'])
+                    self.assertFalse(task.attachments)
+                    self.assertEqual([o['path'] for o in task.outputs], [task.filepath])
+                other.unlink()
+                other.parent.rmdir()
+
+    def test_resume_does_not_claim_unrelated_inline_subtitle(self):
+        """暂停期间别人在临时目录放了同名字幕：继续后跳过这条，文件原样保留。"""
+        from pathlib import Path
+        from unittest.mock import patch
+        task = self.task(1)
+        self.settings.embed_subs = False
+        task.video.info['subtitles'] = {'zh': [{'ext': 'srt', 'data': self.INLINE}]}
+
+        def pause(t, _):
+            t._stop = 'pause'
+            raise core.yt().DownloadCancelled()
+        with patch.object(self.manager, '_download_extras', pause):
+            self.manager._download(task)
+        self.assertEqual(task.status, core.PAUSED)
+        neighbor = Path(task.filepath).with_suffix('.zh.srt')
+        neighbor.write_bytes(b'mine')
+        task._stop = None
+        self.manager._download(task)
+        self.assertEqual(task.status, core.DONE, task.error)
+        self.assertEqual(Path(task.filepath).read_bytes(), self.data['/1.mp4'])
+        self.assertEqual(neighbor.read_bytes(), b'mine')
+        self.assertFalse(task.attachments)
 
     def test_burn_resumes_without_redownload(self):
         from pathlib import Path

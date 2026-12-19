@@ -1,4 +1,5 @@
 """解析结果卡片、行状态与弹幕提示。"""
+from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QVBoxLayout
 from . import core
 from .ui import Card, Spark
@@ -73,6 +74,15 @@ class ResultCard(Card):
         self.tasks = QVBoxLayout()
         self.tasks.setSpacing(10)
         self.v.addLayout(self.tasks)
+
+    def event(self, e):
+        result = super().event(e)
+        if e.type() in (QEvent.Resize, QEvent.LayoutRequest) and self.body is not None:
+            # 滚动区按单行高度分配空间，标签、错误说明或按钮换行后要按实际宽度重新留足高度。
+            height = max(0, self.v.totalHeightForWidth(self.width()))
+            if self.minimumHeight() != height:
+                self.setMinimumHeight(height)
+        return result
 
     def set_body(self, w):
         if self.body is not None:

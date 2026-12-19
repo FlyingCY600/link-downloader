@@ -31,6 +31,14 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.concurrent.thread
 
+internal fun engineWarning(data: JSONObject): String {
+    val cleanup = data.optJSONObject("cleanup")
+    val pending = cleanup?.optInt("pending") ?: 0
+    val kept = cleanup?.optInt("retained") ?: 0
+    val message = if (pending > 0 || kept > 0) "网盘临时转存待清理 $pending 项，累计保留 $kept 项。请在网盘核对。" else ""
+    return listOf(data.optString("loginWarning"), message).filter { it.isNotBlank() }.joinToString("  ")
+}
+
 /** 网盘引擎里的一个下载任务（一个文件）。status：queued / running / paused / completed / failed */
 /** files：任务里有几个文件（BT 种子把勾选的文件合成一个任务）；0 = 就是一个文件 */
 data class PanTask(val id: String, val provider: String, val name: String, val saveDir: String, val filePath: String,
@@ -38,7 +46,8 @@ data class PanTask(val id: String, val provider: String, val name: String, val s
                    val speed: Long, val eta: Long, val verified: String, val files: Int = 0,
                    val needLogin: Boolean = false,          // 失败是因为没登录、登录失效
                    val outputs: String? = null,             // 完成时引擎给的文件清单
-                   val retryAt: Long = 0, val code: String = "") {                 // 失败了，引擎到这个时间自己再试（0 = 不会再试）
+                   val retryAt: Long = 0, val code: String = "", val notice: String = "",
+                   val batchId: String = "", val batchSize: Int = 0) {
     val active get() = status == TaskStatus.RUNNING || status == TaskStatus.QUEUED
 
     companion object {
@@ -47,7 +56,8 @@ data class PanTask(val id: String, val provider: String, val name: String, val s
             o.optString("status"), o.optString("phase"), o.optString("error"), o.optLong("speed"), o.optLong("eta", -1),
             o.optString("verified"), o.optInt("files"),
             EngineError.taskLogin(o.optString("code"), o.optBoolean("needLogin")),
-            o.optJSONArray("outputs")?.toString(), o.optLong("retryAt"), o.optString("code"))
+            o.optJSONArray("outputs")?.toString(), o.optLong("retryAt"), o.optString("code"), o.optString("notice"),
+            o.optString("batchId"), o.optInt("batchSize"))
     }
 }
 
@@ -71,7 +81,7 @@ object PanEngine {
     var settings by mutableStateOf(JSONObject())
         private set
     /** 已经拿到完整的任务列表（启动后最早的零星变化不算） */
-    var tasksLoaded = false
+    var tasksLoaded by mutableStateOf(false)
         private set
 
     var onTasks: ((List<String>) -> Unit)? = null
@@ -95,11 +105,8 @@ object PanEngine {
 
     private val main = Handler(Looper.getMainLooper())
     private val ids = AtomicLong(1)
-    private class Pending(val pipe: EnginePipe?, val reply: EngineReply, val expiry: Runnable) {
-        @Volatile var sending = false
-    }
-    // 添加任务时引擎可能已入队才收到超时取消。只留登记批次所需的值，不保留页面或重复通知超时。
-    private val lateAdditions = HashMap<Long, EngineReply>()
+    private class Pending(val pipe: EnginePipe?, val reply: EngineReply, val expiry: Runnable)
+    // 超时或清卡后的漏单由任务快照中的批次编号恢复，不保留过期的上传或界面回调。
     private val callbacks = ConcurrentHashMap<Long, Pending>()
     var onMessage: ((String) -> Unit)? = null
     private var screen: Any? = null
@@ -126,7 +133,8 @@ object PanEngine {
         (appCtx as? LinkApplication)?.transfers?.onTasks()
     }
 
-    private var listFailed = false
+    internal var listFailed by mutableStateOf(false)
+        private set
     private var proc: Process? = null
     @Volatile private var writer: EnginePipe? = null
     private var appCtx: Application? = null
@@ -154,16 +162,16 @@ object PanEngine {
         val ver = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: ""
         val pb = ProcessBuilder(exe.path, "-data", data.path, "-download", downloadRoot().path, "-app-version", ver)
         pb.environment()["PAN_ENGINE_KEY"] = key
-        val p = try {
-            pb.start()
+        val (p, pipe) = try {
+            startEngineProcess(pb, data)
         } catch (e: Exception) {
             fail("网盘解析组件启动失败：${e.message}")
             return
         }
         proc = p
-        writer = EnginePipe(p.outputStream, SystemClock::elapsedRealtime)
+        writer = pipe
         stopping = false
-        thread(name = "pan-out", isDaemon = true) { readOut(p) }
+        thread(name = "pan-out", isDaemon = true) { readOut(p, pipe) }
         thread(name = "pan-log", isDaemon = true) {
             runCatching { p.errorStream.bufferedReader().forEachLine { Log.i(TAG, CrashLog.engine(it)) } }
         }
@@ -197,13 +205,8 @@ object PanEngine {
         if (waiting) {
             val expiry = Runnable {
                 val request = take(id) ?: return@Runnable
-                if (request.pipe === writer) {
-                    interrupt(id)
-                    if (request.sending && (method == "addShareTasks" || method == "tgDownload")) {
-                        lateAdditions[id] = request.reply.withoutScreen()
-                    }
-                }
-                deliver(request, null, "网盘解析组件没有响应，请重试")
+                if (request.pipe === writer) interrupt(id)
+                deliver(request, null, "网盘解析组件没有响应，请先核对任务列表再重试")
             }
             callbacks[id] = Pending(pipe, EngineReply(save, cb), expiry)
             main.postDelayed(expiry, timeout)
@@ -212,15 +215,20 @@ object PanEngine {
             if (waiting) main.post { take(id)?.let { deliver(it, null, error.ifEmpty { "网盘解析组件没有运行" }) } }
             return id
         }
-        val line = JSONObject().put("id", id).put("method", method).put("params", params ?: JSONObject()).toString() + "\n"
+        // 旧设备可能在写入超时后才真正把内容送到引擎。只限制接单时间，不限制后续执行。
+        val line = JSONObject().put("id", id).put("method", method).put("params", params ?: JSONObject())
+            .put("sendBy", System.currentTimeMillis() + engineWriteTimeout(timeout)).toString() + "\n"
         // 写管道也可能等很久。这里不能捕获 cb，否则清除登记后仍然留着旧页面。
         pipe.send(line, timeout, {
-            callbacks[id]?.sending = true
             writer === pipe && (!waiting || callbacks.containsKey(id))
         }) {
             main.post {
-                lateAdditions.remove(id)
-                take(id)?.let { deliver(it, null, "发送给网盘解析组件失败，请重试") }
+                val request = take(id)
+                if (request != null) {
+                    deliver(request, null, "未能确认指令是否送达，请先核对网盘任务状态")
+                } else if (!waiting && writer === pipe && !stopping) {
+                    onMessage?.invoke("网盘指令发送失败，请核对任务状态后重试")
+                }
             }
         }
         // 识别链接可以从后台发起，登记回调的同时原进程可能已退出。
@@ -259,7 +267,22 @@ object PanEngine {
     fun interrupt(requestId: Long) {
         val pipe = writer ?: return
         val line = JSONObject().put("id", 0).put("method", "cancel").put("params", JSONObject().put("request", requestId)).toString() + "\n"
-        pipe.send(line, 15_000L, { writer === pipe }) {}
+        // 主动停止频道扫描时给引擎留出返回已扫结果的时间。即使取消已写入但无人读，
+        // 也不能让卡片按扫描自身的一小时超时一直显示“正在停止”。
+        if (callbacks[requestId]?.pipe === pipe) main.postDelayed({
+            if (callbacks[requestId]?.pipe === pipe) take(requestId)?.let {
+                deliver(it, null, "未能确认扫描是否停止，请稍后再试")
+            }
+        }, 10_000L)
+        pipe.send(line, 5000L, { writer === pipe }) {
+            main.post {
+                if (writer === pipe && !stopping) {
+                    val pending = take(requestId)
+                    if (pending != null) deliver(pending, null, "取消指令发送失败，请核对任务状态")
+                    else onMessage?.invoke("未能确认取消，请核对网盘任务状态")
+                }
+            }
+        }
     }
 
     /** 识别文字里的网盘分享链接（含提取码）。在后台线程调用。 */
@@ -272,7 +295,7 @@ object PanEngine {
     }
 
     // ---------------------------------------------------------------- 读取（后台线程 → 界面线程）
-    private fun readOut(p: Process) {
+    private fun readOut(p: Process, pipe: EnginePipe) {
         try {
             p.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
                 val msg = runCatching { JSONObject(line) }.getOrNull() ?: return@forEachLine
@@ -286,7 +309,7 @@ object PanEngine {
             Log.w(TAG, "读取网盘解析组件输出失败")
         } finally {
             // 输出管道已断，即使进程仍在等输入，也要通知界面。关闭输入让引擎按正常路径存盘。
-            if (p.isAlive) thread(name = "pan-close", isDaemon = true) { runCatching { p.outputStream.close() } }
+            pipe.close()
             val code = runCatching { if (p.waitFor(2, TimeUnit.SECONDS)) p.exitValue() else -1 }.getOrDefault(-1)
             main.post { onExit(p, code) }
         }
@@ -330,7 +353,7 @@ object PanEngine {
     private fun dispatch(msg: JSONObject) {
         val id = msg.optLong("id", 0)
         if (id != 0L) {
-            val reply = take(id)?.reply ?: lateAdditions.remove(id) ?: return
+            val reply = take(id)?.reply ?: return
             deliver(reply, if (msg.isNull("result")) null else msg.opt("result"), msg.optString("error"), msg.optString("code"))
             return
         }
@@ -343,7 +366,7 @@ object PanEngine {
                 tasksLoaded = false
                 (data as? JSONObject)?.optJSONObject("settings")?.let { settings = it }
                 requestTasks()
-                (data as? JSONObject)?.optString("loginWarning")?.takeIf { it.isNotBlank() }?.let { loginWarning = it }
+                (data as? JSONObject)?.let { engineWarning(it) }?.takeIf { it.isNotBlank() }?.let { loginWarning = it }
                 onReady?.invoke()
             }
             "tasks" -> {
@@ -391,7 +414,6 @@ object PanEngine {
         val closed = writer
         writer = null
         closed?.close()
-        lateAdditions.clear()
         proc = null
         for ((id, request) in callbacks) {
             if (request.pipe === closed) take(id)?.let { deliver(it, null, "网盘解析组件已退出") }

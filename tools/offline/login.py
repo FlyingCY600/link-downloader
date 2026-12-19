@@ -279,6 +279,54 @@ class PageWatchTest(unittest.TestCase):
                     self.assertEqual(b._sniff_page('https://a.com/1', {})[:2], (None, False))
 
 
+class SniffPageAddressTest(unittest.TestCase):
+    """群友反馈（2.9.2）：ewt360 这样的单页应用，网址靠 # 后面那截区分是哪个视频"""
+    URL = 'https://site.com/study/#/play?id=1&part=2'
+
+    def test_keeps_the_part_after_hash(self):
+        """浏览器报的网页地址不带 # 后面那截：记下来的要是原来完整的，回到网页重新找才不会落到首页"""
+        from app import sniffer
+        sn = sniffer.Sniffer(self.URL)
+        sn._on_request({'requestId': '1', 'documentURL': 'https://site.com/study/',
+                        'request': {'url': 'https://cdn.site.com/a.m3u8', 'method': 'GET', 'headers': {}}}, 'page')
+        sn._on_response({'requestId': '1', 'response': {'url': 'https://cdn.site.com/a.m3u8', 'status': 200,
+                                                         'mimeType': 'application/vnd.apple.mpegurl'}}, 'page')
+        sn._on_request({'requestId': '2', 'documentURL': 'https://player.com/embed/9',
+                        'request': {'url': 'https://cdn.site.com/b.m3u8', 'method': 'GET', 'headers': {}}}, 'frame')
+        sn._on_response({'requestId': '2', 'response': {'url': 'https://cdn.site.com/b.m3u8', 'status': 200,
+                                                         'mimeType': 'application/vnd.apple.mpegurl'}}, 'frame')
+        self.assertEqual([r.page_url for r in sn.resources], [self.URL, 'https://player.com/embed/9'])
+        self.assertEqual(sniffer.whole_page('https://site.com/other/', self.URL), 'https://site.com/other/')    # 跳到别的页面了
+        self.assertEqual(sniffer.whole_page('https://site.com/study/#/home', self.URL), 'https://site.com/study/#/home')
+        self.assertEqual(sniffer.whole_page('', self.URL), '')
+
+    def test_static_page(self):
+        with mock.patch.object(page_sniff, '_probe', return_value=True):
+            found = page_sniff._resources(None, [('https://cdn.site.com/a.mp4', 'file', '视频', '')], 'https://site.com/study/', '标题',
+                                          opened=self.URL)
+        self.assertEqual((found[0].page_url, found[0].headers['Referer']), (self.URL, 'https://site.com/study/'))
+
+    def test_private_key_line(self):
+        """密钥行不是标准写法（没有 METHOD=）：网站自己的加密。找到时就标成下不了，下载时说清楚，不是一句「失败：'METHOD'」"""
+        from app import fragfix, sniffer
+        head = '#EXTM3U\n#EXT-X-TARGETDURATION:10\n'
+        tail = '\n#EXTINF:10,\n1.ts\n#EXT-X-ENDLIST\n'
+        for key, private in (('#EXT-X-KEY:METHOD=AES-128,URI="k.key",IV=0x01', False), ('#EXT-X-KEY:METHOD=NONE', False), ('', False),
+                             ('#EXT-X-KEY:URI="k.key",KEYFORMAT="site"', True), ('#EXT-X-KEY:MEATHOD=AES-128,URI="k.key"', True),
+                             ('#EXT-X-KEY:method=AES-128,URI="k.key"', True)):
+            self.assertEqual(sniffer.parse_m3u8(head + key + tail, 'https://a.com/')['protected'], private, key)
+            self.assertEqual(fragfix.private_key(head + key + tail), private, key)
+        from yt_dlp.downloader.hls import HlsFD
+        from yt_dlp.utils import DownloadError
+        with core.new_ydl({'quiet': True}):
+            pass
+        with self.assertRaises(DownloadError) as e:
+            HlsFD.can_download(head + '#EXT-X-KEY:URI="k.key"' + tail, {'url': 'https://a.com/a.m3u8'})
+        hint, _raw = core.friendly_error(e.exception, 'https://a.com/v/1')
+        self.assertIn('加了密', hint)
+        self.assertTrue(HlsFD.can_download(head + '#EXT-X-KEY:METHOD=NONE' + tail, {'url': 'https://a.com/a.m3u8'}))
+
+
 class SniffReadLimitTest(unittest.TestCase):
     """网页嗅探读内容有上限：服务器不理 Range、一直发几十 MB 时，读到上限就断开，不整个读进内存"""
 

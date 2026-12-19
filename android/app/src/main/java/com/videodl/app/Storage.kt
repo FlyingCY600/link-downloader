@@ -130,9 +130,9 @@ object Storage {
         "sha256:" + hash.digest().joinToString("") { "%02x".format(it) }
 
     /** 下载好的视频、音频（主文件）：按保存位置存；GIF 是图片，存到相册（「图片/链接解析下载器」） */
-    fun saveMedia(ctx: Context, src: File, displayName: String, mime: String, isCancelled: () -> Boolean = { false }): Written {
-        if (mime.startsWith("image/")) return saveToPictures(ctx, src, "", displayName, mime, isCancelled)
-        tree(ctx)?.let { return writeToTree(ctx, it, "", displayName, mime) { out -> copy(src, out, isCancelled) } }
+    fun saveMedia(ctx: Context, src: File, displayName: String, mime: String, tree: Uri?, isCancelled: () -> Boolean): Written {
+        if (mime.startsWith("image/")) return saveToPictures(ctx, src, "", displayName, mime, tree, isCancelled)
+        tree?.let { return writeToTree(ctx, it, "", displayName, mime) { out -> copy(src, out, isCancelled) } }
         if (location(ctx) == "movies" && mime.startsWith("video/")) {
             return Written(save(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${Environment.DIRECTORY_MOVIES}/$FOLDER",
                 displayName, mime) { out -> copy(src, out, isCancelled) })
@@ -140,13 +140,21 @@ object Storage {
         return Written(saveToDownloads(ctx, src, displayName, mime, isCancelled = isCancelled))
     }
 
-    /** 字幕、弹幕数据这些附属文件：自选文件夹时放在它里面的子文件夹，否则在「下载/链接解析下载器/<子文件夹>」 */
-    fun saveExtra(ctx: Context, src: File, displayName: String, mime: String, subfolder: String): Written {
-        tree(ctx)?.let { return writeToTree(ctx, it, subfolder, displayName, mime) { out -> copy(src, out) { false } } }
-        return Written(saveToDownloads(ctx, src, displayName, mime, subfolder))
+    // 写入前才判断实际目标。未获授权而回落到本机的文件不需要访问云端。
+    private fun extraTree(ctx: Context, allowWrite: (Boolean) -> Boolean): Uri? {
+        val target = tree(ctx)
+        if (!allowWrite(target != null)) throw java.util.concurrent.CancellationException("已跳过附件")
+        return target
     }
 
-    private fun copy(src: File, out: java.io.OutputStream, isCancelled: () -> Boolean) {
+    /** 字幕、弹幕数据这些附属文件：自选文件夹时放在它里面的子文件夹，否则在「下载/链接解析下载器/<子文件夹>」 */
+    fun saveExtra(ctx: Context, src: File, displayName: String, mime: String, subfolder: String,
+                  isCancelled: () -> Boolean, allowWrite: (Boolean) -> Boolean): Written {
+        extraTree(ctx, allowWrite)?.let { return writeToTree(ctx, it, subfolder, displayName, mime) { out -> copy(src, out, isCancelled) } }
+        return Written(saveToDownloads(ctx, src, displayName, mime, subfolder, isCancelled))
+    }
+
+    internal fun copy(src: File, out: java.io.OutputStream, isCancelled: () -> Boolean) {
         src.inputStream().use { input ->
             val buf = ByteArray(1 shl 20)
             while (true) {
@@ -272,8 +280,8 @@ object Storage {
 
     /** 图文帖的图片（和实况视频）存到相册：「图片/链接解析下载器/<标题>/」。视频走视频库（同一个文件夹，相册里一起显示）。 */
     fun saveToPictures(ctx: Context, src: File, folder: String, displayName: String, mime: String,
-                       isCancelled: () -> Boolean = { false }): Written {
-        tree(ctx)?.let { return writeToTree(ctx, it, folder, displayName, mime) { out -> copy(src, out, isCancelled) } }
+                       tree: Uri?, isCancelled: () -> Boolean): Written {
+        tree?.let { return writeToTree(ctx, it, folder, displayName, mime) { out -> copy(src, out, isCancelled) } }
         val dir = "${Environment.DIRECTORY_PICTURES}/$FOLDER" + if (folder.isNotEmpty()) "/$folder" else ""
         val collection = if (mime.startsWith("video/")) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
                          else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
@@ -281,20 +289,27 @@ object Storage {
     }
 
     /** 封面存到相册（「图片/链接解析下载器」），统一转成 JPG，相册和各种 App 都能直接看。 */
-    fun saveCover(ctx: Context, src: File, displayName: String): Written {
+    fun saveCover(ctx: Context, src: File, displayName: String, allowWrite: (Boolean) -> Boolean,
+                  isCancelled: () -> Boolean): Written {
+        if (isCancelled()) throw java.util.concurrent.CancellationException("已跳过封面")
         val dir = "${Environment.DIRECTORY_PICTURES}/$FOLDER"
         val isJpeg = src.extension.lowercase() in setOf("jpg", "jpeg")
         val bmp = if (isJpeg) null else BitmapFactory.decodeFile(src.absolutePath)
         val write: (java.io.OutputStream) -> Unit = { out ->
             if (bmp != null) {
-                bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
-                bmp.recycle()
+                if (isCancelled()) throw java.util.concurrent.CancellationException("已跳过封面")
+                check(bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)) { "封面转换失败" }
+                if (isCancelled()) throw java.util.concurrent.CancellationException("已跳过封面")
             } else {
-                src.inputStream().use { it.copyTo(out) }
+                copy(src, out, isCancelled)
             }
         }
-        tree(ctx)?.let { return writeToTree(ctx, it, "", "$displayName.jpg", "image/jpeg", write) }   // 自选文件夹：封面也放这里
-        return Written(save(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, dir, "$displayName.jpg", "image/jpeg", write))
+        try {
+            extraTree(ctx, allowWrite)?.let { return writeToTree(ctx, it, "", "$displayName.jpg", "image/jpeg", write) }
+            return Written(save(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, dir, "$displayName.jpg", "image/jpeg", write))
+        } finally {
+            bmp?.recycle()
+        }
     }
 
     private fun save(ctx: Context, collection: Uri, relativePath: String, displayName: String, mime: String,

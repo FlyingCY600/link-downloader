@@ -47,10 +47,7 @@ internal class CoreUpdateModel(private val vm: MainViewModel) {
         }
     }
 
-    /** 需要重启 App 才生效：下载了新内核但还在用旧的，或者恢复了内置版本但还在用在线更新的 */
-    val corePending get() = coreInfo?.let {
-        (it.downloaded.isNotEmpty() && it.downloaded != it.version) || (it.downloaded.isEmpty() && it.active)
-    } == true
+    val corePending get() = coreInfo?.pending == true
 
     fun updateCore(manual: Boolean = true) {
         if (coreBusy) return

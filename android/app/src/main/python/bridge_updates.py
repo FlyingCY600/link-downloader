@@ -9,12 +9,23 @@ import json
 
 def core_info():
     from app import core_update as cu
+    # 设置页可能比预加载先查询。与解析器共用首次导入的锁，等自检和必要的回退完成再报告。
+    if bridge._core_override:
+        bridge._core.yt()
+    active = cu.override_active()
+    warning = ''
+    if not active:
+        if bridge._core_override:
+            warning = '更新的解析内核未通过自检，已自动回到内置版。可以重新检查更新。'
+        elif bridge._core_override_error[0]:
+            warning = '更新的解析内核未能启用，已使用内置版。可以重新检查更新。'
     return json.dumps({
         'version': cu.current_version(block=False),
         'bundled': cu.bundled_version() or '',
-        'downloaded': cu.override_version() or '',      # 已下载的新内核（可能还没生效，要重启 App）
-        'active': bool(bridge._core_override),                  # 这次启动用的是在线更新的版本
-        'error': bridge._core_override_error[0],
+        # 坏包可能因占用仍在原目录，不能把它当成下次重启可用的新版本。
+        'downloaded': (cu.override_version() if active else cu.pending_version()) or '',
+        'active': active,
+        'error': warning,
     })
 
 

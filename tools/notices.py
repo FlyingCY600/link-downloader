@@ -37,7 +37,7 @@ def inputs(root):
         for raw in (root / name).read_text(encoding='utf-8').splitlines():
             line = raw.strip()
             if line.startswith(('implementation(', 'install(', 'val media3 ', 'val composeBom ',
-                                'val ytDlp', 'id("com.chaquo.python")', 'version = "', 'abiFilters ')):
+                                'val ytDlp', 'val goTags ', 'id("com.chaquo.python")', 'version = "', 'abiFilters ')):
                 lines.append(line)
     yield 'android', digest('\n'.join(sorted(lines)).encode('utf-8'))
 
@@ -133,6 +133,37 @@ def check_installer(path):
             raise ValueError('安装包内未检出完整的随包许可，或固实压缩数据不完整')
 
 
+def check_native(archive, platform, expected):
+    """只把第三方二进制与已核对的清单比对。每次重编的程序和引擎另查。"""
+    mobile = platform == 'android'
+    root = '' if mobile else '链接解析下载器/'
+    generated = ({'lib/arm64-v8a/libpanengine.so'} if mobile else
+                 {'LinkDownloader.exe', '_internal/pan-engine.exe'})
+    actual = {}
+
+    def scan(files, parent=''):
+        seen = set()
+        for entry in files.infolist():
+            name = entry.filename
+            if name in seen:
+                raise ValueError(f'压缩包有重名文件 {name}')
+            seen.add(name)
+            if mobile and not parent and name.lower().endswith('.imy'):
+                with ZipFile(io.BytesIO(files.read(entry))) as inner:
+                    scan(inner, name + '!/')
+            if not name.lower().endswith(('.dll', '.pyd', '.so', '.exe')):
+                continue
+            if not name.startswith(root) or '!' in name:
+                raise ValueError(f'原生文件位置异常 {name}')
+            key = parent + name[len(root):]
+            if key not in generated:
+                with files.open(entry) as stream:
+                    actual[key] = hashlib.file_digest(stream, 'sha256').hexdigest()
+
+    scan(archive)
+    compare(platform + ' 随包原生文件', expected.items(), actual.items())
+
+
 def check_archive(path, data=None):
     data = data or check_sources()
     mobile = path.suffix == '.apk'
@@ -162,6 +193,7 @@ def check_archive(path, data=None):
                 shipped = [k.split('.dist-info/')[0].replace('-', '==') for k in packages.namelist()
                            if k.endswith('.dist-info/METADATA')]
             compare('安卓 Python', data[platform]['python'], shipped)
+        check_native(archive, platform, data[platform]['nativeSha256'])
         with tempfile.TemporaryDirectory() as folder:
             engine = Path(folder) / ('libpanengine.so' if mobile else 'pan-engine.exe')
             engine.write_bytes(archive.read('lib/arm64-v8a/libpanengine.so' if mobile else prefix + 'pan-engine.exe'))

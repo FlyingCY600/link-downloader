@@ -173,6 +173,7 @@ class DownloadInstaller(unittest.TestCase):
         cls.connect.set()
         cls.rest.set()
         cls.srv.shutdown()
+        cls.srv.server_close()
 
     def start(self, path, folder, cancelled=None):
         """在后台下载；返回 (线程, 结果列表)"""

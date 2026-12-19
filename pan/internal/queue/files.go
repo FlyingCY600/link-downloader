@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 )
@@ -14,40 +15,66 @@ type OutputFile struct {
 }
 
 func identify(base, rel string, dir bool) (OutputFile, bool) {
+	f, err := inspectOutput(base, rel, dir)
+	return f, err == nil
+}
+
+var errOutputChanged = errors.New("文件已变动或无法确认归属")
+
+func inspectOutput(base, rel string, dir bool) (OutputFile, error) {
 	if rel != "" && !filepath.IsLocal(rel) {
-		return OutputFile{}, false
+		return OutputFile{}, errOutputChanged
 	}
 	path := filepath.Join(base, rel)
 	for parent := path; parent != filepath.Clean(base); {
 		parent = filepath.Dir(parent)
 		info, err := os.Lstat(parent)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return OutputFile{}, false
+		if err != nil {
+			return OutputFile{}, err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return OutputFile{}, errOutputChanged
 		}
 	}
 	info, err := os.Lstat(path)
-	if err != nil || info.IsDir() != dir || (!dir && !info.Mode().IsRegular()) || info.Mode()&os.ModeSymlink != 0 {
-		return OutputFile{}, false
+	if err != nil {
+		return OutputFile{}, err
+	}
+	if info.IsDir() != dir || (!dir && !info.Mode().IsRegular()) || info.Mode()&os.ModeSymlink != 0 {
+		return OutputFile{}, errOutputChanged
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return OutputFile{}, false
+		return OutputFile{}, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || !os.SameFile(info, st) {
-		return OutputFile{}, false
+	if err != nil {
+		return OutputFile{}, err
+	}
+	if !os.SameFile(info, st) {
+		return OutputFile{}, errOutputChanged
 	}
 	id := fileID(f, st)
-	return OutputFile{Relative: rel, ID: id, Size: st.Size(), Modified: st.ModTime().UnixNano()}, id != ""
+	if id == "" {
+		return OutputFile{}, errOutputChanged
+	}
+	return OutputFile{Relative: rel, ID: id, Size: st.Size(), Modified: st.ModTime().UnixNano()}, nil
 }
 
 func (p OutputFile) remove(base string, dir bool) bool {
-	now, ok := identify(base, p.Relative, dir)
-	if !ok || now.ID != p.ID || (!dir && now != p) {
-		return false
+	return p.removeChecked(base, dir) == nil
+}
+
+func (p OutputFile) removeChecked(base string, dir bool) error {
+	now, err := inspectOutput(base, p.Relative, dir)
+	if err != nil {
+		return err
 	}
-	return os.Remove(filepath.Join(base, p.Relative)) == nil
+	if now.ID != p.ID || (!dir && now != p) {
+		return errOutputChanged
+	}
+	return os.Remove(filepath.Join(base, p.Relative))
 }
 
 func recordOutputs(path string, selected []string, interrupted bool) []OutputFile {
@@ -68,9 +95,21 @@ func recordOutputs(path string, selected []string, interrupted bool) []OutputFil
 	return result
 }
 
-func removeOutputs(path string, files []OutputFile) {
-	for _, f := range files {
-		if !f.remove(path, false) || f.Relative == "" {
+func removeOutputs(path string, files []OutputFile) []RemovalItem {
+	items := make([]RemovalItem, len(files))
+	for i, f := range files {
+		err := f.removeChecked(path, false)
+		switch {
+		case err == nil:
+			items[i].Status = "deleted"
+		case errors.Is(err, errOutputChanged):
+			items[i].Status, items[i].Reason = "kept", "changed"
+		case errors.Is(err, os.ErrNotExist):
+			items[i].Status = "missing"
+		default:
+			items[i].Status = "failed"
+		}
+		if err != nil || f.Relative == "" {
 			continue
 		}
 		for parent := filepath.Dir(f.Relative); parent != "."; parent = filepath.Dir(parent) {
@@ -80,6 +119,7 @@ func removeOutputs(path string, files []OutputFile) {
 		}
 		_ = os.Remove(path) // 只会删掉空目录
 	}
+	return items
 }
 
 // 多个分享任务可能共用几级目录。只登记本次要创建的目录或同批任务已经创建的目录。

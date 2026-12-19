@@ -5,30 +5,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"pandl/internal/account"
 	"pandl/internal/engine"
+	"pandl/internal/provider/staging"
 	"pandl/internal/share"
 )
 
 // 百度不给非会员大文件的网页下载地址（见 download.go 的 errClientOnly），改成：
-// 先转存到自己网盘的临时文件夹 → 用「下载自己网盘里的文件」的接口拿地址 → 下完删掉。
+// 先转存到自己网盘的临时文件夹 → 用「下载自己网盘里的文件」的接口拿地址，副本留给用户核对清理。
 // 速度还是百度给非会员的速度（2026-12 实测每秒 0.1 MB 左右），只是从「完全下不了」变成能下。
 //
 // 注意：不要用 filemetas 的 origin=dlna。那是给投屏用的地址，不限速，但拿来下载等于绕过非会员限速，
 // 百度在查（非视频文件直接报 31329 hit illegal dlna），用户的账号可能被限制。
 
-// tempDir 是自己网盘里存放临时转存文件的文件夹，里面的文件下载完会自动删除（和夸克、123云盘 用同一个名字）。
+// tempDir 是自己网盘里存放临时转存文件的文件夹，沿用旧名称以便续传。
 const tempDir = "/PanDL临时转存（可删除）"
-
-// 残留文件超过多久没被任何任务引用就清理掉。同一个账号的手机版、电脑版共用这个文件夹，互相看不到对方在下什么，
-// 限速的时候一个文件能下大半天，所以给得比较宽。
-const sweepAge = 24 * time.Hour
 
 // directMax 是非会员不用转存、能直接下载的大小（实测 39 MB 可以，60 MB 不行）。只用来提前提醒用户，
 // 下载时总是先试直接下。
@@ -69,6 +64,7 @@ func (v *visit) api(ctx context.Context, method, path string, form url.Values, o
 // driveFile 是自己网盘里的一个文件。
 type driveFile struct {
 	FsID  flexInt `json:"fs_id"`
+	Dir   flexInt `json:"isdir"`
 	Path  string  `json:"path"`
 	Size  flexInt `json:"size"`
 	MTime flexInt `json:"server_mtime"`
@@ -146,6 +142,9 @@ func (v *visit) quota(ctx context.Context) (free, total int64, err error) {
 	if err := v.api(ctx, http.MethodGet, "/api/quota?checkexpire=1&checkfree=1", nil, &r); err != nil {
 		return -1, 0, err
 	}
+	if r.Errno == -6 {
+		return -1, 0, engine.Permanent(fmt.Errorf("百度网盘%w", account.ErrExpired))
+	}
 	if r.Errno != 0 || r.Total <= 0 {
 		return -1, 0, fmt.Errorf("查询网盘空间失败（错误码 %d）", r.Errno)
 	}
@@ -215,7 +214,7 @@ func (v *visit) save(ctx context.Context, ts taskSource) (driveFile, error) {
 		}
 		switch code {
 		case 0:
-			if len(r.Extra.List) == 0 || !inTemp(r.Extra.List[0].To) {
+			if len(r.Extra.List) != 1 || !inTemp(r.Extra.List[0].To) || r.Extra.List[0].ToID <= 0 {
 				return driveFile{}, errors.New("百度转存后没有说文件存在哪里，请稍后重试")
 			}
 			return driveFile{Path: r.Extra.List[0].To, FsID: r.Extra.List[0].ToID, Size: flexInt(ts.Size)}, nil
@@ -244,33 +243,10 @@ func (v *visit) save(ctx context.Context, ts taskSource) (driveFile, error) {
 	}
 }
 
-// inTemp：只动临时文件夹里面的文件。
+// inTemp：仅认可临时文件夹下的直接子文件。
 func inTemp(path string) bool {
-	return strings.HasPrefix(path, tempDir+"/") && !strings.Contains(path, "/../")
-}
-
-// remove 删掉临时文件夹里的文件（别的位置的文件一律不删）。
-func (v *visit) remove(ctx context.Context, files ...driveFile) error {
-	var paths []string
-	for _, f := range files {
-		if inTemp(f.Path) {
-			paths = append(paths, f.Path)
-		}
-	}
-	if len(paths) == 0 {
-		return nil
-	}
-	list, _ := json.Marshal(paths)
-	var r struct {
-		Errno int `json:"errno"`
-	}
-	if err := v.api(ctx, http.MethodPost, "/api/filemanager?opera=delete&async=2&onnest=fail", url.Values{"filelist": {string(list)}}, &r); err != nil {
-		return err
-	}
-	if r.Errno != 0 && r.Errno != -9 {
-		return fmt.Errorf("删除网盘里的临时文件失败（错误码 %d）", r.Errno)
-	}
-	return nil
+	name, ok := strings.CutPrefix(path, tempDir+"/")
+	return ok && name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00")
 }
 
 // findOwn 在自己网盘里找分享出去的原文件：自己分享的文件百度不让转存，直接下原文件就行。
@@ -296,8 +272,8 @@ func (v *visit) findOwn(ctx context.Context, ts taskSource) (driveFile, error) {
 	return driveFile{}, errGone
 }
 
-// StagedBytes：正在下载的临时文件占了多少空间（下完就删，会腾出来）。
-func (r *Resolver) StagedBytes() int64 { return r.space.Busy() }
+// 百度副本保留在网盘，不计入下载完成后会自动释放的空间。
+func (*Resolver) StagedBytes() int64 { return 0 }
 
 // Stage 说明下这个分享要不要先转存、网盘还剩多少（实现 share.Stager，界面用它提前提醒）。
 func (s *session) Stage(ctx context.Context) (share.Stage, error) {
@@ -306,7 +282,9 @@ func (s *session) Stage(ctx context.Context) (share.Stage, error) {
 		return share.Stage{}, nil
 	}
 	st := share.Stage{Drive: "百度网盘", Why: "百度不让非会员直接下 50 MB 以上的文件，会先临时转存到你的网盘", Min: directMax, Free: -1,
-		Slow: "百度对非会员限速，每秒大约 0.1 MB（1 GB 要 3 小时左右）"}
+		After: "下载后会保留临时副本，请到百度网盘手动核对清理",
+		Room:  "到百度网盘核对并清理不再需要的临时副本",
+		Slow:  "百度对非会员限速，每秒大约 0.1 MB（1 GB 要 3 小时左右）"}
 	if acc.UID != "" && acc.UID == s.uk {
 		return st, nil // 自己的分享：直接下原文件，不用转存
 	}
@@ -321,7 +299,7 @@ func (s *session) Stage(ctx context.Context) (share.Stage, error) {
 
 // viaDrive 先转存到自己的网盘，再从自己网盘拿下载地址。
 func (r *Resolver) viaDrive(ctx context.Context, v *visit, ts taskSource) (*engine.Source, error) {
-	engine.ReportPhase(ctx, "正在转存到你的百度网盘（下载完自动删除）")
+	engine.ReportPhase(ctx, "正在转存到你的百度网盘（副本会保留，请手动核对清理）")
 	var saved driveFile
 	var total int64
 	err := r.space.Save(ctx, ts.Size,
@@ -330,21 +308,20 @@ func (r *Resolver) viaDrive(ctx context.Context, v *visit, ts taskSource) (*engi
 			return
 		},
 		func(ctx context.Context) (string, error) {
-			engine.ReportPhase(ctx, "正在转存到你的百度网盘（下载完自动删除）")
 			f, err := v.save(ctx, ts)
 			saved = f
-			return f.id(), err
+			return "", err // 仅串行检查额度和转存，不登记将来会释放的空间。
 		},
-		func() { engine.ReportPhase(ctx, "你的百度网盘空间不够，等前面的文件下完再转存") })
+		func() {}) // Keeps 模式下空间不足立即返回，不会进入等待。
 	var full *engine.FullError
 	if errors.As(err, &full) {
-		return nil, engine.Permanent(errors.New(full.Text("百度网盘", total, r.leftovers(ctx, v))))
+		return nil, engine.Permanent(errors.New(full.Text("百度网盘", total, 0)))
 	}
 	if err != nil {
 		return nil, err
 	}
-	// 马上记下来：之后不管是暂停、出错还是软件退出，都能接着用、或者删掉它
-	ts.TempPath, ts.TempFsID = saved.Path, saved.id()
+	// 马上记下来：暂停、出错或软件退出后，都能核对同一副本并继续使用。
+	ts.TempPath, ts.TempFsID, ts.TempOwner = saved.Path, saved.id(), staging.Owner(v.acc.UID)
 	persist, _ := json.Marshal(ts)
 	if err := engine.PersistSource(ctx, persist); err != nil {
 		return &engine.Source{Persist: persist}, err
@@ -369,6 +346,9 @@ func (r *Resolver) fromDrive(ctx context.Context, v *visit, ts taskSource, path,
 				return nil, err
 			}
 		}
+		if ts.TempOwner != "" && ts.TempOwner != staging.Owner(v.acc.UID) {
+			return nil, engine.Permanent(staging.ErrAccountChanged)
+		}
 		f, err := v.meta(ctx, path, fsid, true)
 		if err != nil {
 			return nil, err
@@ -384,67 +364,15 @@ func (r *Resolver) fromDrive(ctx context.Context, v *visit, ts taskSource, path,
 	}
 }
 
-// leftovers：临时文件夹里还有几个文件（暂停、失败的任务留下的，也占着空间）。
-func (r *Resolver) leftovers(ctx context.Context, v *visit) int {
-	files, err := v.list(ctx, tempDir)
-	if err != nil {
-		return 0
-	}
-	return len(files)
-}
-
-// Finish 删除临时转存的文件（下载完成或任务被删除时调用）。
-func (r *Resolver) Finish(ctx context.Context, raw json.RawMessage) error {
+// Finish 不向网盘发起删除。百度的删除请求只认路径，查完文件编号到请求
+// 生效之间仍可能换入同名文件。已有副本仅上报保留，交给用户核对。
+func (*Resolver) Finish(_ context.Context, raw json.RawMessage) error {
 	var ts taskSource
-	if err := json.Unmarshal(raw, &ts); err != nil || ts.TempPath == "" || !inTemp(ts.TempPath) {
+	if err := json.Unmarshal(raw, &ts); err != nil || ts.TempPath == "" && ts.TempFsID == "" {
 		return nil
 	}
-	v, err := r.visit(ctx, baseURL+"/disk/main")
-	if err != nil {
-		return err // 没登录：留着，登录后再清理
-	}
-	f, err := v.meta(ctx, ts.TempPath, ts.TempFsID, false) // 再核对一次：位置和编号都对才删
-	if err == nil {
-		err = v.remove(ctx, f)
-	}
-	if err != nil && !errors.Is(err, errGone) {
-		return err
-	}
-	r.space.Release(ts.TempFsID)
-	return nil
+	return staging.ErrRetained
 }
 
-// Sweep 删除临时文件夹里没有任务引用、而且放了很久（sweepAge）的残留文件。
-func (r *Resolver) Sweep(ctx context.Context, referenced []json.RawMessage) error {
-	if acc, ok := r.accounts.Get(share.Baidu); !ok || acc.Cookies["BDUSS"] == "" {
-		return nil // 没登录就不清理
-	}
-	v, err := r.visit(ctx, baseURL+"/disk/main")
-	if err != nil {
-		return err
-	}
-	files, err := v.list(ctx, tempDir)
-	if errors.Is(err, errGone) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	keep := map[string]bool{}
-	for _, raw := range referenced {
-		var ts taskSource
-		if json.Unmarshal(raw, &ts) == nil && ts.TempFsID != "" {
-			keep[ts.TempFsID] = true
-		}
-	}
-	var stale []driveFile
-	for _, f := range files {
-		if !keep[f.id()] && time.Since(time.Unix(int64(f.MTime), 0)) > sweepAge {
-			stale = append(stale, f)
-		}
-	}
-	if len(stale) > 0 {
-		log.Printf("清理百度网盘里残留的 %d 个临时文件", len(stale))
-	}
-	return v.remove(ctx, stale...)
-}
+// Sweep 不扫描、清理共享目录。
+func (*Resolver) Sweep(context.Context, []json.RawMessage) error { return nil }

@@ -9,6 +9,7 @@ import (
 
 	"pandl/internal/account"
 	"pandl/internal/engine"
+	"pandl/internal/provider/staging"
 	"pandl/internal/share"
 )
 
@@ -46,9 +47,9 @@ func TestTransferPersistsBeforeGettingDownloadURL(t *testing.T) {
 	deleted := len(d.trashed)
 	d.mu.Unlock()
 	if deleted != 0 {
-		t.Fatal("保存失败不应丢弃临时文件所有权")
+		t.Fatal("保存失败不应删除未确认归属的副本")
 	}
-	if err := r.Finish(context.Background(), src.Persist); err != nil {
+	if err := r.Finish(context.Background(), src.Persist); err != staging.ErrRetained || len(d.trashed) != 0 {
 		t.Fatal(err)
 	}
 }
